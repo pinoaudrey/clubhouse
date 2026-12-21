@@ -15,7 +15,9 @@ links, no ids, no markup.
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import re
 import socket
 import urllib.error
@@ -24,24 +26,32 @@ import urllib.request
 PAGE_URL = "http://127.0.0.1:4820"
 QUEUE_URL = f"{PAGE_URL}/api/queue"
 
-# The page answers from a local process. A slow answer means it hangs, and the
-# poll must not wait on it.
-QUEUE_TIMEOUT_SECONDS = 3.0
+# The page itself waits up to about 40 s for the Inbox behind it (two reads of
+# 10 s, each after a status call of up to 10 s), and then answers with the
+# Inbox's own problem. Wait longer than that, so a slow Inbox reads as an Inbox
+# problem and not as a page that hangs. This poll has its own thread.
+QUEUE_TIMEOUT_SECONDS = 45.0
+# A queue of open cards is small. A larger answer is not one.
+MAX_ANSWER_BYTES = 1_000_000
 
 OLDEST_LIMIT = 3
 TITLE_CHARS = 80
 TYPE_CHARS = 40
-SESSION_CHARS = 60
 
-# The one place that says how to bring the page back. Replace these when a
-# launchd agent keeps the page running. This repo is public, so the page's
-# folder is named in words, not as a path.
-PAGE_DOWN_FIX = "In a terminal, in the page's folder, run:"
-PAGE_DOWN_FIX_COMMAND = "corepack pnpm start"
-PAGE_SLOW_FIX = "Stop it with Ctrl-C in its terminal. Then, in its folder, run:"
+# This repo is public, so the command that starts the page on this Mac lives in
+# a local file, never in the code: {"fix": "<words>", "fix_command": "<command>"}.
+LOCAL_FIX_PATH = os.path.expanduser("~/.config/clubhouse/decision-page.json")
+PAGE_DOWN_FIX = (
+    "Start the decision page. To show its exact start command here, put it in "
+    "~/.config/clubhouse/decision-page.json as fix_command."
+)
 INBOX_PROBLEM_FIX = "Open the decision page. It shows the fix."
+BAD_ANSWER_FIX = (
+    "The page and this card read different versions of the queue. Update the "
+    "older one to the version of the other, then restart it."
+)
 
-_CODE = re.compile(r"^[a-z][a-z_]{0,39}$")
+_CODE = re.compile(r"[a-z][a-z_]{0,39}")
 # Whitespace controls (tab, newline) are left for split() to fold into spaces.
 _HIDDEN = re.compile(r"[\x00-\x08\x0e-\x1b\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 
@@ -54,31 +64,37 @@ def collect_decisions(url: str = QUEUE_URL, timeout: float | None = None) -> dic
     """The decisions block. Always a block: the page's state is the answer."""
     try:
         with _OPENER.open(url, timeout=timeout or QUEUE_TIMEOUT_SECONDS) as response:
-            body = response.read()
+            body = response.read(MAX_ANSWER_BYTES + 1)
     except urllib.error.HTTPError as error:
         return _problem_block(_read_error_body(error))
     except (TimeoutError, socket.timeout):
-        return _page_down("not_answering", PAGE_SLOW_FIX)
+        return _page_down("not_answering")
     except urllib.error.URLError as error:
         if isinstance(error.reason, (TimeoutError, socket.timeout)):
-            return _page_down("not_answering", PAGE_SLOW_FIX)
-        return _page_down("not_running", PAGE_DOWN_FIX)
+            return _page_down("not_answering")
+        return _page_down("not_running")
+    except http.client.HTTPException:
+        return _inbox_problem("bad_answer")
     except OSError:
-        return _page_down("not_running", PAGE_DOWN_FIX)
+        return _page_down("not_running")
+    except Exception:  # the block must say what this poll saw, never keep an old count
+        return _inbox_problem("bad_answer")
+    if len(body) > MAX_ANSWER_BYTES:
+        return _inbox_problem("bad_answer")
     return _cards_block(_parse(body))
 
 
 def _read_error_body(error: urllib.error.HTTPError) -> object:
     try:
-        return _parse(error.read())
-    except OSError:
+        return _parse(error.read(MAX_ANSWER_BYTES))
+    except (OSError, http.client.HTTPException):
         return None
 
 
 def _parse(body: bytes) -> object:
     try:
         return json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -96,7 +112,7 @@ def _cards_block(answer: object) -> dict:
 def _problem_block(answer: object) -> dict:
     problem = answer.get("problem") if isinstance(answer, dict) else None
     code = problem.get("code") if isinstance(problem, dict) else None
-    if not isinstance(code, str) or not _CODE.match(code):
+    if not isinstance(code, str) or not _CODE.fullmatch(code):
         return _inbox_problem("bad_answer")
     return _inbox_problem(code)
 
@@ -105,7 +121,6 @@ def _summary(card: dict) -> dict:
     return {
         "title": _plain(card.get("title"), TITLE_CHARS) or "untitled decision",
         "type": _plain(card.get("type"), TYPE_CHARS),
-        "session": _plain(card.get("session"), SESSION_CHARS),
     }
 
 
@@ -119,15 +134,23 @@ def _plain(text: object, limit: int) -> str | None:
     return line or None
 
 
-def _page_down(code: str, fix: str) -> dict:
-    return {
-        "count": 0,
-        "oldest": [],
-        "state": "page_down",
-        "problem_code": code,
-        "fix": fix,
-        "fix_command": PAGE_DOWN_FIX_COMMAND,
-    }
+def _local_fix() -> dict:
+    """This Mac's own start command for the page, from LOCAL_FIX_PATH, or the words alone."""
+    try:
+        with open(LOCAL_FIX_PATH, encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        saved = None
+    command = saved.get("fix_command") if isinstance(saved, dict) else None
+    words = saved.get("fix") if isinstance(saved, dict) else None
+    if not isinstance(command, str) or not command.strip():
+        return {"fix": PAGE_DOWN_FIX}
+    fix = words if isinstance(words, str) and words.strip() else "In a terminal, run:"
+    return {"fix": fix, "fix_command": command.strip()}
+
+
+def _page_down(code: str) -> dict:
+    return {"count": 0, "oldest": [], "state": "page_down", "problem_code": code, **_local_fix()}
 
 
 def _inbox_problem(code: str) -> dict:
@@ -136,5 +159,5 @@ def _inbox_problem(code: str) -> dict:
         "oldest": [],
         "state": "inbox_problem",
         "problem_code": code,
-        "fix": INBOX_PROBLEM_FIX,
+        "fix": BAD_ANSWER_FIX if code == "bad_answer" else INBOX_PROBLEM_FIX,
     }

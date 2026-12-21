@@ -81,23 +81,20 @@ public struct DecisionSummary: Codable, Equatable {
     public let title: String
     /// A short label for the kind of ask, e.g. "Pick a name". Nil when the card has none.
     public let type: String?
-    public let session: String?
 
-    public init(title: String, type: String? = nil, session: String? = nil) {
+    public init(title: String, type: String? = nil) {
         self.title = title
         self.type = type
-        self.session = session
     }
 
-    enum CodingKeys: String, CodingKey { case title, type, session }
+    enum CodingKeys: String, CodingKey { case title, type }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let title = (try? c.decodeIfPresent(String.self, forKey: .title)).flatMap { $0 }
         self.init(
             title: title.flatMap { $0.isEmpty ? nil : $0 } ?? "untitled decision",
-            type: (try? c.decodeIfPresent(String.self, forKey: .type)).flatMap { $0 },
-            session: (try? c.decodeIfPresent(String.self, forKey: .session)).flatMap { $0 }
+            type: (try? c.decodeIfPresent(String.self, forKey: .type)).flatMap { $0 }
         )
     }
 }
@@ -214,12 +211,26 @@ struct DecisionsGroup: View {
 
     private var isClickable: Bool { copiesCommand || onOpen != nil }
 
+    /// What a click does. Nothing from a card can change it: only the state, and the daemon's own command.
+    public enum Click: Equatable {
+        case copy(String)
+        case open(URL)
+    }
+
+    public static func click(_ block: DecisionsBlock) -> Click {
+        if block.state == .pageDown, let command = block.fixCommand, !command.isEmpty {
+            return .copy(command)
+        }
+        return .open(DecisionsBlock.pageURL)
+    }
+
     private func act() {
-        if copiesCommand {
-            AppActions.copyToClipboard(block.fixCommand ?? "")
+        switch Self.click(block) {
+        case .copy(let command):
+            AppActions.copyToClipboard(command)
             didCopy = true
-        } else {
-            onOpen?(DecisionsBlock.pageURL)
+        case .open(let url):
+            onOpen?(url)
         }
     }
 

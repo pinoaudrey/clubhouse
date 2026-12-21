@@ -7,6 +7,7 @@ text may pass through.
 
 from __future__ import annotations
 
+import importlib
 import json
 import socket
 import sys
@@ -33,6 +34,33 @@ def _card(n: int, **over) -> dict:
         "inboxHref": "http://127.0.0.1:9999/#thread=t1",
     }
     return {**card, **over}
+
+
+@pytest.fixture(autouse=True)
+def no_local_fix(tmp_path, monkeypatch):
+    """No test reads this Mac's own start command."""
+    monkeypatch.setattr(decisions, "LOCAL_FIX_PATH", str(tmp_path / "decision-page.json"))
+    return tmp_path / "decision-page.json"
+
+
+def _raw_listener(reply: bytes) -> str:
+    """A port that answers every connection with these bytes, then closes."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                conn.recv(65536)
+                conn.sendall(reply)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{server.getsockname()[1]}/api/queue"
 
 
 @pytest.fixture
@@ -92,7 +120,7 @@ def test_waiting_cards_give_the_count_and_the_first_three(page):
     assert block["state"] == "ok"
     assert block["count"] == 5
     assert block["oldest"] == [
-        {"title": f"Which name fits the new widget {n}?", "type": "Pick a name", "session": "widget naming"}
+        {"title": f"Which name fits the new widget {n}?", "type": "Pick a name"}
         for n in (1, 2, 3)
     ]
     assert "problem_code" not in block and "fix" not in block
@@ -111,14 +139,13 @@ def test_card_text_is_cut_to_one_short_plain_line(page):
     assert len(summary["title"]) == decisions.TITLE_CHARS
     assert summary["title"].endswith("…")
     assert summary["type"] is None
-    assert summary["session"] is None
 
 
 def test_only_the_summary_fields_pass_through(page):
     """The inbox link and the card id stay on the page: the card opens the
     page itself, never a link that an agent wrote."""
     page.answer({"cards": [_card(1)]})
-    assert set(collect_decisions(page.url)["oldest"][0]) == {"title", "type", "session"}
+    assert set(collect_decisions(page.url)["oldest"][0]) == {"title", "type"}
 
 
 def test_a_card_with_no_title_still_counts(page):
@@ -169,8 +196,50 @@ def test_a_refused_connection_means_the_page_is_down_with_its_start_fix():
         "state": "page_down",
         "problem_code": "not_running",
         "fix": decisions.PAGE_DOWN_FIX,
-        "fix_command": decisions.PAGE_DOWN_FIX_COMMAND,
     }
+
+
+def test_the_start_command_comes_from_this_macs_own_file(no_local_fix):
+    no_local_fix.write_text(json.dumps({"fix": "Restart it:", "fix_command": "  start-the-page  "}))
+    block = collect_decisions(_closed_port())
+    assert (block["fix"], block["fix_command"]) == ("Restart it:", "start-the-page")
+
+
+@pytest.mark.parametrize("saved", ["not json", "[]", '{"fix_command": 7}', '{"fix_command": "  "}'])
+def test_a_bad_local_file_gives_the_words_alone(no_local_fix, saved):
+    no_local_fix.write_text(saved)
+    block = collect_decisions(_closed_port())
+    assert block["fix"] == decisions.PAGE_DOWN_FIX
+    assert "fix_command" not in block
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"SSH-2.0-not-http\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"cards\": [",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n" + b"[" * 10000 + b"]" * 10000,
+    ],
+    ids=["not http", "cut body", "deep nesting"],
+)
+def test_an_answer_that_breaks_the_read_says_so_and_keeps_no_count(reply):
+    block = collect_decisions(_raw_listener(reply), timeout=2)
+    assert block["count"] == 0
+    assert block["state"] in {"inbox_problem", "page_down"}
+    assert block["fix"]
+
+
+def test_an_answer_too_large_for_a_queue_is_not_read_as_one(page):
+    page.body = b'{"cards": [' + b'{"title": "x"},' * 80_000 + b'{"title": "x"}]}'
+    block = collect_decisions(page.url)
+    assert (block["state"], block["problem_code"]) == ("inbox_problem", "bad_answer")
+
+
+def test_a_problem_code_with_more_than_a_word_is_a_bad_answer(page):
+    page.answer({"problem": {"code": "stopped\n"}}, status=503)
+    block = collect_decisions(page.url)
+    assert block["problem_code"] == "bad_answer"
+    assert block["fix"] == decisions.BAD_ANSWER_FIX
 
 
 def test_a_slow_page_gives_up_and_says_it_does_not_answer(page):
@@ -180,8 +249,7 @@ def test_a_slow_page_gives_up_and_says_it_does_not_answer(page):
     assert time.monotonic() - started < 0.9
     assert block["state"] == "page_down"
     assert block["problem_code"] == "not_answering"
-    assert block["fix"] == decisions.PAGE_SLOW_FIX
-    assert block["fix_command"] == decisions.PAGE_DOWN_FIX_COMMAND
+    assert block["fix"] == decisions.PAGE_DOWN_FIX
 
 
 def test_the_read_passes_the_page_request_guard(page):
@@ -197,8 +265,10 @@ def test_the_read_ignores_a_proxy_from_the_environment(page, monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", _closed_port().rsplit("/api", 1)[0])
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
+    # The opener reads the environment once, at import.
+    importlib.reload(decisions)
     page.answer({"cards": [_card(1)]})
-    assert collect_decisions(page.url)["count"] == 1
+    assert decisions.collect_decisions(page.url)["count"] == 1
 
 
 def test_the_page_address_is_the_loopback_page():

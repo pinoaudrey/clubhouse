@@ -171,11 +171,11 @@ extension DecisionsBlock {
         count: 3,
         oldest: [
             DecisionSummary(title: "Which name fits the new settings widget?",
-                            type: "Pick a name", session: "widget naming"),
+                            type: "Pick a name"),
             DecisionSummary(title: "Keep the old export format for one more release?",
-                            type: nil, session: "export cleanup"),
+                            type: nil),
             DecisionSummary(title: "Run the full suite before the merge?",
-                            type: "QA check", session: "test pass"),
+                            type: "QA check"),
         ],
         state: .ok
     )

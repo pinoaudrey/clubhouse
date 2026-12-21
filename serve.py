@@ -721,9 +721,11 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
     _ensure_loopback(host)
     daemon = HudDaemon()
     # prime once so /v1/hud has data on the first request; a failing collector must
+    # (decisions is not primed here: its read can wait for a slow page, and its own
+    # thread polls it at once)
     # log and let startup continue rather than kill the daemon (the loop retries).
     for prime in (daemon.poll_usage_once, daemon.poll_setup_once,
-                  daemon.poll_swap_once, daemon.poll_static_once, daemon.poll_decisions_once,
+                  daemon.poll_swap_once, daemon.poll_static_once,
                   daemon.poll_activity_once):
         try:
             prime()

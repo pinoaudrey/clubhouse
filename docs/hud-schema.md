@@ -362,7 +362,7 @@ still produces a block when its score is 0, and `null` otherwise.
 {
   "count": 3,
   "oldest": [
-    { "title": "Which name fits the new settings widget?", "type": "Pick a name", "session": "widget naming" }
+    { "title": "Which name fits the new settings widget?", "type": "Pick a name" }
   ],
   "state": "ok"
 }
@@ -374,13 +374,15 @@ still produces a block when its score is 0, and `null` otherwise.
   "oldest": [],
   "state": "page_down",
   "problem_code": "not_running",
-  "fix": "In a terminal, in the page's folder, run:",
-  "fix_command": "corepack pnpm start"
+  "fix": "In a terminal, run:",
+  "fix_command": "<this Mac's own start command>"
 }
 ```
 
 Read from `GET http://127.0.0.1:4820/api/queue`, the local decision page, with
-a 3-second timeout. The page answers `{"cards": [...]}`, or `{"problem":
+a 45-second timeout, longer than the page's own wait for the Inbox, on its own
+thread. A read that fails in any way gives a problem block, never the last
+count. The page answers `{"cards": [...]}`, or `{"problem":
 {"code": ...}}` with an error status when the Inbox behind it cannot give the
 cards. The card text comes from agents, so the daemon passes on only short
 plain text: no ids, no links, no markup.
@@ -391,11 +393,10 @@ plain text: no ids, no links, no markup.
 | `oldest` | array | The first cards in the page's own order, at most 3. The cards carry no time, so the page's order stands for age. Empty in every state but `ok`. |
 | `oldest[].title` | string | The question, on one line, cut to 80 characters. `untitled decision` when the card has none. |
 | `oldest[].type` | string or null | A short label for the kind of ask (`Pick a name`, `Send as you`), cut to 40 characters. |
-| `oldest[].session` | string or null | The session or thread that asks, cut to 60 characters. |
 | `state` | `"ok"` \| `"page_down"` \| `"inbox_problem"` | `ok`: the page answered with the cards. `page_down`: nothing answered on the port, or the answer took longer than the timeout. `inbox_problem`: the page runs but could not give the cards, or gave an answer outside this contract. |
-| `problem_code` | string, absent when `ok` | For `page_down`: `not_running` or `not_answering`. For `inbox_problem`: the page's own problem code (`stopped`, `decisions_off`, ...), or `bad_answer` for an answer outside the contract. Only a lowercase word passes through. |
-| `fix` | string, absent when `ok` | What to do, in words. For `inbox_problem` it sends the reader to the page, which shows the fix for each problem code. |
-| `fix_command` | string, `page_down` only | The command that starts the page, ready to copy. |
+| `problem_code` | string, absent when `ok` | For `page_down`: `not_running` or `not_answering`. For `inbox_problem`: the page's own problem code (`stopped`, `decisions_off`, ...), or `bad_answer` for an answer outside the contract (a broken or cut answer, or one larger than 1 MB). Only a lowercase word passes through. |
+| `fix` | string, absent when `ok` | What to do, in words. For `inbox_problem` it sends the reader to the page, which shows the fix for each problem code. For `bad_answer` it says to bring the two versions together. |
+| `fix_command` | string, `page_down` only, optional | The command that starts the page, ready to copy. This repo is public, so the daemon reads it from `~/.config/clubhouse/decision-page.json` (`{"fix": "<words>", "fix_command": "<command>"}`) on the Mac. Without that file, `fix` says how to set it. |
 
 A reader shows a row for `ok` with a count above zero, and for each problem
 state. An `ok` with nothing waiting shows nothing. The only address a reader

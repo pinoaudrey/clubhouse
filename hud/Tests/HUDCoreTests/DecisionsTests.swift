@@ -30,7 +30,7 @@ final class DecisionsTests: XCTestCase {
         XCTAssertEqual(block.state, .ok)
         XCTAssertEqual(block.count, 4)
         XCTAssertEqual(block.oldest.first, DecisionSummary(title: "Which name fits the new widget?",
-                                                           type: "Pick a name", session: "naming"))
+                                                           type: "Pick a name"))
         XCTAssertNil(block.oldest.last?.type)
         XCTAssertEqual(block.waitingCount, 4)
         XCTAssertTrue(block.showsRow)
@@ -119,6 +119,14 @@ final class DecisionsTests: XCTestCase {
 
     func testTheRowOpensOnlyTheLoopbackPage() {
         XCTAssertEqual(DecisionsBlock.pageURL.absoluteString, "http://127.0.0.1:4820")
+        let hostile = DecisionsBlock(count: 1, oldest: [DecisionSummary(title: "https://evil.example/x", type: "open me")],
+                                     state: .ok)
+        XCTAssertEqual(DecisionsGroup.click(hostile), .open(DecisionsBlock.pageURL))
+        let inbox = DecisionsBlock(count: 0, state: .inboxProblem, problemCode: "stopped", fixCommand: "rm -rf ~")
+        XCTAssertEqual(DecisionsGroup.click(inbox), .open(DecisionsBlock.pageURL))
+        XCTAssertEqual(DecisionsGroup.click(.samplePageDown), .copy(DecisionsBlock.samplePageDown.fixCommand!))
+        let noCommand = DecisionsBlock(count: 0, state: .pageDown, problemCode: "not_running", fix: "Start it.")
+        XCTAssertEqual(DecisionsGroup.click(noCommand), .open(DecisionsBlock.pageURL))
     }
 
     // MARK: - Menu bar count
