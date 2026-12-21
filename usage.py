@@ -18,6 +18,7 @@ from __future__ import annotations
 import getpass
 import hashlib
 import json
+import math
 import sqlite3
 import subprocess
 import sys
@@ -395,7 +396,8 @@ def _retry_after_seconds(headers) -> float | None:
 
 
 def _short_delay(seconds: float) -> str:
-    seconds = max(0, int(seconds))
+    # Round up: a wait of 45 s read back from a large monotonic clock can come out as 44.999...
+    seconds = max(0, math.ceil(seconds - 1e-6))
     return f"{seconds}s" if seconds < 60 else f"{round(seconds / 60)}m"
 
 

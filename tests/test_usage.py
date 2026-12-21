@@ -725,3 +725,12 @@ def test_codex_usage_prefers_the_account_limit_over_a_newer_model_limit(tmp_path
     assert usage.windows and usage.windows[0].pct == 39.0
     assert usage.read_at is not None
     assert usage.read_at.isoformat() == "2026-08-04T21:08:57.263000+00:00"
+
+
+def test_a_wait_read_back_from_a_large_clock_keeps_its_whole_seconds():
+    import usage as usage_module
+
+    assert usage_module._short_delay(44.99999999) == "45s"
+    assert usage_module._short_delay(44.2) == "45s"
+    assert usage_module._short_delay(0) == "0s"
+
