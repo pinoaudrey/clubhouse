@@ -186,8 +186,8 @@ extension DecisionsBlock {
         count: 0,
         state: .pageDown,
         problemCode: "not_running",
-        fix: "In a terminal, in the page's folder, run:",
-        fixCommand: "corepack pnpm start"
+        fix: "In a terminal, run:",
+        fixCommand: "launchctl kickstart -k gui/501/decision-page"
     )
 }
 

@@ -129,7 +129,7 @@ struct DecisionsGroup: View {
 
     private var heading: some View {
         HStack(spacing: 7) {
-            Circle().fill(block.state == .ok ? Theme.red : Theme.forest).frame(width: 7, height: 7)
+            Circle().fill(Theme.red).frame(width: 7, height: 7)
             Text("DECISIONS")
                 .font(Theme.label(10, weight: .semibold))
                 .tracking(1.0)
