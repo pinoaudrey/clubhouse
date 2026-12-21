@@ -35,6 +35,18 @@ final class RenderTests: XCTestCase {
         try assertNonEmptyPNG(at: out)
     }
 
+    @MainActor
+    func testRendersTheDecisionPageDownInBothAppearances() throws {
+        for scheme in [ColorScheme.dark, .light] {
+            let out = FileManager.default.temporaryDirectory
+                .appendingPathComponent("agenthud-hud-decisions-down-test-\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: out) }
+
+            try PreviewRenderer.renderDecisionsDownPNG(to: out, scale: 2, colorScheme: scheme)
+            try assertNonEmptyPNG(at: out)
+        }
+    }
+
     /// The sample has sessions blocked on you, so these carry the needs-you
     /// badge on the bar and the NEEDS YOU section on the card, in both inks.
     @MainActor

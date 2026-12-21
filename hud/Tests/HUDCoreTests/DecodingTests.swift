@@ -20,6 +20,7 @@ final class DecodingTests: XCTestCase {
         XCTAssertEqual(snap.agents.count, 3)
         XCTAssertNotNil(snap.value)
         XCTAssertNotNil(snap.soonestReset)
+        XCTAssertNil(snap.decisions)  // a v1 snapshot has no decisions block
     }
 
     func testSubscriptionFieldsRoundTrip() throws {

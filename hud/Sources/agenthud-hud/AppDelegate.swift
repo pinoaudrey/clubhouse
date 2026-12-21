@@ -275,6 +275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSWorkspace.shared.open(link)
                 self?.hidePanel()
             },
+            onOpenDecisions: { [weak self] page in
+                NSWorkspace.shared.open(page)
+                self?.hidePanel()
+            },
             onResize: { [weak self] size in self?.resizePanel(to: size) }
         )
         .environmentObject(store)
@@ -330,6 +334,7 @@ private struct CardHost: View {
     @EnvironmentObject var store: HUDStore
     let onSelectAgent: (Agent) -> Void
     let onFixSetup: (URL) -> Void
+    let onOpenDecisions: (URL) -> Void
     let onResize: (CGSize) -> Void
 
     var body: some View {
@@ -338,7 +343,8 @@ private struct CardHost: View {
             now: store.now,
             onRefresh: { store.refreshNow() },
             onSelectAgent: onSelectAgent,
-            onFixSetup: onFixSetup
+            onFixSetup: onFixSetup,
+            onOpenDecisions: onOpenDecisions
         )
         .padding(10)
         .fixedSize(horizontal: false, vertical: true)

@@ -11,6 +11,9 @@ import HUDCore
 //   agenthud-hud --render-preview-menubar out.png  -> render the menu-bar glance and
 //                                                  its dropdown card, then exit
 //   agenthud-hud --render-preview-menubar-light out.png -> the same, light bar
+//   agenthud-hud --render-preview-decisions-down out.png -> the card with the
+//                                                  decision page down
+//   agenthud-hud --render-preview-decisions-down-light out.png -> the same, light
 // The preview modes are how reviewers (and CI) see the UI headlessly.
 
 let args = CommandLine.arguments
@@ -52,6 +55,12 @@ runRender("--render-preview-menubar", defaultName: "preview-menubar.png") { url 
 }
 runRender("--render-preview-menubar-light", defaultName: "preview-menubar-light.png") { url in
     try PreviewRenderer.renderMenubarPNG(to: url, scale: 2, colorScheme: .light)
+}
+runRender("--render-preview-decisions-down", defaultName: "preview-decisions-down.png") { url in
+    try PreviewRenderer.renderDecisionsDownPNG(to: url, scale: 2, colorScheme: .dark)
+}
+runRender("--render-preview-decisions-down-light", defaultName: "preview-decisions-down-light.png") { url in
+    try PreviewRenderer.renderDecisionsDownPNG(to: url, scale: 2, colorScheme: .light)
 }
 
 MainActor.assumeIsolated {
