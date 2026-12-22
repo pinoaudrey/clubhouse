@@ -4,10 +4,11 @@ import SwiftUI
 // the one section that asks you to do something. Two groups: Blocked (a
 // session stopped on a question or a permission prompt) and Finished (a
 // session that went idle in the last two hours, with work you have not looked
-// at). A click on a row brings that session forward.
+// at). A click on a row brings that session forward. Between them sits
+// DECISIONS, the cards that wait on the local decision page (Decisions.swift).
 //
-// Rendered only when either group has a row. A card with nothing waiting
-// should not carry an empty heading about it.
+// Rendered only when a group has a row. A card with nothing waiting should not
+// carry an empty heading about it.
 
 public struct NeedsYouSection: View {
     public let needsYou: NeedsYou
@@ -15,15 +16,22 @@ public struct NeedsYouSection: View {
     /// Called with the row's agent on a click. Nil in previews and tests, which
     /// is why it is a seam rather than a direct call into SessionFocus.
     public var onSelect: ((Agent) -> Void)?
+    /// The decision page's answer. Nil, or nothing to show, leaves the group out.
+    public var decisions: DecisionsBlock?
+    /// Called with the page address when the decisions row is clicked.
+    public var onOpenDecisions: ((URL) -> Void)?
     /// Finished starts folded: a finished session can wait for a look, and its
     /// rows pushed the limits and the setup panel down the card.
     @State private var showsFinished: Bool
 
     public init(needsYou: NeedsYou, now: Date, onSelect: ((Agent) -> Void)? = nil,
+                decisions: DecisionsBlock? = nil, onOpenDecisions: ((URL) -> Void)? = nil,
                 showsFinished: Bool = false) {
         self.needsYou = needsYou
         self.now = now
         self.onSelect = onSelect
+        self.decisions = decisions
+        self.onOpenDecisions = onOpenDecisions
         _showsFinished = State(initialValue: showsFinished)
     }
 
@@ -33,6 +41,9 @@ public struct NeedsYouSection: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !needsYou.blocked.isEmpty {
                     group("BLOCKED", dot: Theme.red, agents: needsYou.blocked)
+                }
+                if let decisions, decisions.showsRow {
+                    DecisionsGroup(block: decisions, onOpen: onOpenDecisions)
                 }
                 if !needsYou.finished.isEmpty {
                     group("FINISHED", dot: Theme.agentDot, agents: needsYou.finished,
@@ -159,8 +170,8 @@ struct NeedsYouRow: View {
     }
 }
 
-/// The menu bar's needs-you mark: how many sessions are blocked on you, on a
-/// red pill. The caller leaves it out at zero, so the bar says nothing when
+/// The menu bar's needs-you mark: how many sessions are blocked on you, plus
+/// the decisions that wait on the decision page, on a red pill. The caller leaves it out at zero, so the bar says nothing when
 /// nobody waits.
 ///
 /// A pill rather than a dot beside the number: the bar already puts a small
@@ -180,6 +191,6 @@ struct NeedsYouBadge: View {
             .frame(minWidth: 16, minHeight: 15)
             .background(Capsule().fill(Theme.red))
             .accessibilityElement(children: .ignore)
-        .accessibilityLabel(count == 1 ? "1 session needs you" : "\(count) sessions need you")
+        .accessibilityLabel(count == 1 ? "1 thing needs you" : "\(count) things need you")
     }
 }

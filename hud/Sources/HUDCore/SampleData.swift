@@ -157,9 +157,38 @@ extension HUDSnapshot {
             soonestReset: SoonestReset(subscriptionID: "codex", kind: "session_5h", resetsAt: at(38)),
             setup: .sampleWithProblems,
             swap: swap,
-            staticFindings: .sampleDue
+            staticFindings: .sampleDue,
+            decisions: .sampleWaiting
         )
     }()
+}
+
+// The decision page in the three states the card draws: cards waiting, nothing
+// waiting (no row), and a page that is not running (the row gives its fix).
+// Made-up card text only.
+extension DecisionsBlock {
+    static let sampleWaiting = DecisionsBlock(
+        count: 3,
+        oldest: [
+            DecisionSummary(title: "Which name fits the new settings widget?",
+                            type: "Pick a name"),
+            DecisionSummary(title: "Keep the old export format for one more release?",
+                            type: nil),
+            DecisionSummary(title: "Run the full suite before the merge?",
+                            type: "QA check"),
+        ],
+        state: .ok
+    )
+
+    static let sampleNoneWaiting = DecisionsBlock(count: 0, state: .ok)
+
+    static let samplePageDown = DecisionsBlock(
+        count: 0,
+        state: .pageDown,
+        problemCode: "not_running",
+        fix: "In a terminal, run:",
+        fixCommand: "launchctl kickstart -k gui/501/decision-page"
+    )
 }
 
 // The setup block in both of its interesting states. Problems are the sample the
@@ -253,7 +282,26 @@ extension HUDSnapshot {
             soonestReset: s.soonestReset,
             setup: .sampleAllClear,
             swap: s.swap,
-            staticFindings: .sampleClear
+            staticFindings: .sampleClear,
+            decisions: .sampleNoneWaiting
+        )
+    }()
+
+    /// The problems sample with the decision page down: the row says so and
+    /// gives the command that starts it.
+    public static let sampleDecisionsDown: HUDSnapshot = {
+        let s = HUDSnapshot.sample
+        return HUDSnapshot(
+            version: s.version,
+            generatedAt: s.generatedAt,
+            subscriptions: s.subscriptions,
+            agents: s.agents,
+            value: s.value,
+            soonestReset: s.soonestReset,
+            setup: s.setup,
+            swap: s.swap,
+            staticFindings: s.staticFindings,
+            decisions: .samplePageDown
         )
     }()
 }

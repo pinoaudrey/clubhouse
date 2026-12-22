@@ -97,9 +97,10 @@ public struct MenuBarContentView: View {
         .fixedSize()
     }
 
-    /// Sessions blocked on you. Leftmost on the bar, and absent at zero.
+    /// Sessions blocked on you, plus the decisions that wait on the page.
+    /// Leftmost on the bar, and absent at zero.
     public var needsYouCount: Int {
-        snapshot?.waitingAgentCount ?? 0
+        snapshot?.needsYouCount ?? 0
     }
 
     /// True only for real problems. A setup the daemon could not check shows

@@ -1,4 +1,4 @@
-# HUD snapshot schema (v5)
+# HUD snapshot schema (v6)
 
 The `agenthud serve` daemon maintains one JSON snapshot of subscription usage and
 live agent activity. It is written atomically to `~/.cache/agenthud/hud.json` on
@@ -10,14 +10,14 @@ renamed.
 `subscriptions[].trees`, and `subscriptions[].active`. **v3** added the `swap`
 block. **v4** added `agents[].session_id`, `title`, `surface`, `tty`,
 `host_session_id`, and `state_since`, and started to list Claude Desktop app sessions in `agents[]`.
-**v5** added the `static` block.
+**v5** added the `static` block. **v6** added the `decisions` block.
 Everything from v1 is unchanged, and every field added since is optional
 on the reading side, so an older snapshot still decodes.
 
 ## Serving it
 
 - `GET /v1/hud` returns the snapshot as `application/json`.
-- `GET /v1/health` returns `{"ok": true, "version": 5}`.
+- `GET /v1/health` returns `{"ok": true, "version": 6}`.
 - Any other path returns `404`.
 - The server binds loopback only (default `127.0.0.1:8737`). CORS is permissive
   (`Access-Control-Allow-Origin: *`) because only localhost can reach it anyway.
@@ -51,6 +51,9 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 - Static findings poll every 5 minutes. `~/pitch/bin/static.mjs --json` walks the
   workspace in under a second, and its findings change only when someone edits
   a document there.
+- Decisions poll every 30 seconds. The local decision page answers in
+  milliseconds, and it sends its own notification for each new card, so the
+  count can lag by half a minute.
 
 ## Top-level shape
 
@@ -64,13 +67,14 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
   "soonest_reset": { ... } | null,
   "setup": { ... } | null,
   "swap": { ... } | null,
-  "static": { ... } | null
+  "static": { ... } | null,
+  "decisions": { ... } | null
 }
 ```
 
 | field | type | meaning |
 |---|---|---|
-| `version` | int | Schema version. `5` for this contract. |
+| `version` | int | Schema version. `6` for this contract. |
 | `generated_at` | ISO8601 string with offset | When this snapshot was built (UTC). |
 | `subscriptions` | array | One entry per Claude account plus Codex. OpenCode is BYOK, not a subscription, so it never appears here. |
 | `agents` | array | Every running claude / codex / opencode session detected right now: terminal sessions, plus Claude Desktop app sessions. |
@@ -78,6 +82,7 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 | `soonest_reset` | object or null | The single earliest-resetting window across all subscriptions, or `null` when no window reports a reset time. |
 | `setup` | object or null | Whether the shared agent setup in `~/.agents` is healthy, verbatim from `check-setup.sh --json`. `null` means the question could not be asked — **never that the setup is fine**. |
 | `swap` | object or null | claude-swap's account rotation state: the managed slots, which one holds the default profile's credential, and whether the auto-rotator is alive. `null` means cswap is absent or could not answer — the card omits the auto-rotation state from the ACCOUNTS rule, **never renders it as "rotation off"**. |
+| `decisions` | object or null | The decisions that wait for an answer on the local decision page, or what stops the page from giving them. `null` only before the first poll. |
 | `static` | object or null | The count of Static findings in the Pitch workspace (`~/pitch`), and the link that sends them to the Raya seat in a new Claude Code session. `null` means the question could not be asked, **never that there are no findings**. |
 
 ## `subscriptions[]`
@@ -350,3 +355,51 @@ same request.
 `null` as a whole when the workspace or `node` is missing, or when the engine
 fails, hangs, or answers outside the contract. An engine without the `fix` field
 still produces a block when its score is 0, and `null` otherwise.
+
+## `decisions`
+
+```json
+{
+  "count": 3,
+  "oldest": [
+    { "title": "Which name fits the new settings widget?", "type": "Pick a name" }
+  ],
+  "state": "ok"
+}
+```
+
+```json
+{
+  "count": 0,
+  "oldest": [],
+  "state": "page_down",
+  "problem_code": "not_running",
+  "fix": "In a terminal, run:",
+  "fix_command": "<this Mac's own start command>"
+}
+```
+
+Read from `GET http://127.0.0.1:4820/api/queue`, the local decision page, with
+a 45-second timeout, longer than the page's own wait for the Inbox, on its own
+thread. A read that fails in any way gives a problem block, never the last
+count. The page answers `{"cards": [...]}`, or `{"problem":
+{"code": ...}}` with an error status when the Inbox behind it cannot give the
+cards. The card text comes from agents, so the daemon passes on only short
+plain text: no ids, no links, no markup.
+
+| field | type | meaning |
+|---|---|---|
+| `count` | int | How many cards wait. `0` in every state but `ok`. |
+| `oldest` | array | The first cards in the page's own order, at most 3. The cards carry no time, so the page's order stands for age. Empty in every state but `ok`. |
+| `oldest[].title` | string | The question, on one line, cut to 80 characters. `untitled decision` when the card has none. |
+| `oldest[].type` | string or null | A short label for the kind of ask (`Pick a name`, `Send as you`), cut to 40 characters. |
+| `state` | `"ok"` \| `"page_down"` \| `"inbox_problem"` | `ok`: the page answered with the cards. `page_down`: nothing answered on the port, or the answer took longer than the timeout. `inbox_problem`: the page runs but could not give the cards, or gave an answer outside this contract. |
+| `problem_code` | string, absent when `ok` | For `page_down`: `not_running` or `not_answering`. For `inbox_problem`: the page's own problem code (`stopped`, `decisions_off`, ...), or `bad_answer` for an answer outside the contract (a broken or cut answer, or one larger than 1 MB). Only a lowercase word passes through. |
+| `fix` | string, absent when `ok` | What to do, in words. For `inbox_problem` it sends the reader to the page, which shows the fix for each problem code. For `bad_answer` it says to bring the two versions together. |
+| `fix_command` | string, `page_down` only, optional | The command that starts the page, ready to copy. This repo is public, so the daemon reads it from `~/.config/clubhouse/decision-page.json` (`{"fix": "<words>", "fix_command": "<command>"}`) on the Mac. Without that file, `fix` says how to set it. |
+
+A reader shows a row for `ok` with a count above zero, and for each problem
+state. An `ok` with nothing waiting shows nothing. The only address a reader
+opens is the page itself, `http://127.0.0.1:4820`, never a link from the card
+text. The page sends its own notification for each new card, so a reader sends
+none.

@@ -63,6 +63,22 @@ public enum PreviewRenderer {
         )
     }
 
+    /// Renders the card with the decision page down, so the row's problem
+    /// text and its fix can be reviewed.
+    @discardableResult
+    public static func renderDecisionsDownPNG(
+        to url: URL,
+        scale: CGFloat = 2,
+        colorScheme: ColorScheme = .dark
+    ) throws -> URL {
+        try renderCardPNG(
+            snapshot: .sampleDecisionsDown,
+            to: url,
+            scale: scale,
+            colorScheme: colorScheme
+        )
+    }
+
     /// Renders the menu-bar glance (status-item content) beside its dropdown
     /// card over a desktop-gray backdrop, so reviewers see both the collapsed
     /// glance and the click-through card in one image.

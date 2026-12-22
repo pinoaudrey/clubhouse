@@ -70,6 +70,8 @@ swift run agenthud-hud --render-preview-clear preview-all-clear.png        # all
 swift run agenthud-hud --render-preview-clear-light preview-all-clear-light.png
 swift run agenthud-hud --render-preview-menubar preview-menubar.png
 swift run agenthud-hud --render-preview-menubar-light preview-menubar-light.png
+swift run agenthud-hud --render-preview-decisions-down preview-decisions-down.png
+swift run agenthud-hud --render-preview-decisions-down-light preview-decisions-down-light.png
 ```
 
 The card follows the system appearance: every semantic colour is a
@@ -95,6 +97,7 @@ python3 -m pytest tests         # the daemon: collectors, usage, pricing, snapsh
 | `subscriptions.py` | which Claude organizations this machine is signed into, and what to call them |
 | `setup_health.py` | runs `~/.agents/bin/check-setup.sh --json` and folds the answer in |
 | `static_debt.py` | runs `~/pitch/bin/static.mjs --json` for the Static count and the fix-session link |
+| `decisions.py` | reads the open cards from the local decision page (`127.0.0.1:4820/api/queue`) for the decisions count |
 | `collectors.py` / `models.py` | the shared session model the collectors are built on |
 | `docs/hud-schema.md` | the frozen snapshot contract the Swift app decodes |
 | `hud/Sources/HUDCore` | contract structs, theme, formatting, and every SwiftUI view |
@@ -121,10 +124,14 @@ Claude Code writes for every live session, terminal or Desktop app, so it knows
 which ones wait on you and what they wait for.
 
 - **The menu bar** leads with a coral pill that counts the sessions blocked on
-  you. It is absent at zero.
-- **The card** opens with NEEDS YOU, in two groups. **Blocked** lists the
-  waiting sessions, longest wait first, with what each waits for. **Finished**
-  lists the sessions that went idle in the last two hours, newest first.
+  you and the decisions that wait on the decision page. It is absent at zero.
+- **The card** opens with NEEDS YOU, in up to three groups. **Blocked** lists
+  the waiting sessions, longest wait first, with what each waits for.
+  **Decisions** is one row: how many cards wait on the decision page, and the
+  first title with its type. A click opens the page. When the page does not
+  run, the row says so and gives the command that starts it, and a click
+  copies that command. **Finished** lists the sessions that went idle in the
+  last two hours, newest first.
 - **A click on a row** brings that session forward. A terminal session selects
   its Terminal.app tab by tty and raises the window. The first click triggers
   the macOS Automation prompt for Terminal. A Desktop session opens in the
@@ -135,7 +142,7 @@ which ones wait on you and what they wait for.
   The sessions that are already waiting at launch do not send one, and a
   finished session never does. The first launch asks for permission. The
   notifications work only in `Clubhouse.app`, because `swift run` has no bundle
-  id.
+  id. A decision sends no notification from here: the page sends its own.
 
 ## The menu bar
 

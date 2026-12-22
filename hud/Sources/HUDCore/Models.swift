@@ -1,7 +1,7 @@
 import Foundation
 
 // Codable structs mirroring the daemon contract served at
-// http://127.0.0.1:8737/v1/hud (version 5). Field names match the JSON
+// http://127.0.0.1:8737/v1/hud (version 6). Field names match the JSON
 // exactly; do not rename them. Anything the daemon may omit or send as null
 // is modeled as an Optional so decoding never throws on a sparse snapshot.
 
@@ -23,6 +23,9 @@ public struct HUDSnapshot: Codable, Equatable {
     /// The Static findings in the Pitch workspace. Optional so a pre-v5
     /// snapshot still decodes. `nil` means *unknown*, never "no findings".
     public let staticFindings: StaticBlock?
+    /// The decisions that wait on the local decision page. Optional so a
+    /// pre-v6 snapshot still decodes. `nil` shows no row.
+    public let decisions: DecisionsBlock?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -34,6 +37,7 @@ public struct HUDSnapshot: Codable, Equatable {
         case setup
         case swap
         case staticFindings = "static"
+        case decisions
     }
 
     public init(
@@ -45,7 +49,8 @@ public struct HUDSnapshot: Codable, Equatable {
         soonestReset: SoonestReset?,
         setup: SetupBlock? = nil,
         swap: SwapBlock? = nil,
-        staticFindings: StaticBlock? = nil
+        staticFindings: StaticBlock? = nil,
+        decisions: DecisionsBlock? = nil
     ) {
         self.version = version
         self.generatedAt = generatedAt
@@ -56,6 +61,7 @@ public struct HUDSnapshot: Codable, Equatable {
         self.setup = setup
         self.swap = swap
         self.staticFindings = staticFindings
+        self.decisions = decisions
     }
 }
 

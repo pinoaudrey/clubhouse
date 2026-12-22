@@ -22,19 +22,24 @@ public struct PopoverCard: View {
     /// control is clicked. Nil in previews and tests, for the same reason as
     /// `onRefresh`.
     public var onFixSetup: ((URL) -> Void)?
+    /// Called with the decision page address when the decisions row is
+    /// clicked. Nil in previews and tests, for the same reason as `onRefresh`.
+    public var onOpenDecisions: ((URL) -> Void)?
 
     public init(
         snapshot: HUDSnapshot?,
         now: Date = Date(),
         onRefresh: (() -> Void)? = nil,
         onSelectAgent: ((Agent) -> Void)? = nil,
-        onFixSetup: ((URL) -> Void)? = nil
+        onFixSetup: ((URL) -> Void)? = nil,
+        onOpenDecisions: ((URL) -> Void)? = nil
     ) {
         self.snapshot = snapshot
         self.now = now
         self.onRefresh = onRefresh
         self.onSelectAgent = onSelectAgent
         self.onFixSetup = onFixSetup
+        self.onOpenDecisions = onOpenDecisions
     }
 
     private var orderedSubs: [Subscription] {
@@ -46,8 +51,9 @@ public struct PopoverCard: View {
             if let snap = snapshot {
                 CardHeaderView(now: now)
                 let needsYou = snap.needsYou(now: now)
-                if !needsYou.isEmpty {
-                    NeedsYouSection(needsYou: needsYou, now: now, onSelect: onSelectAgent)
+                if !needsYou.isEmpty || snap.decisions?.showsRow == true {
+                    NeedsYouSection(needsYou: needsYou, now: now, onSelect: onSelectAgent,
+                                    decisions: snap.decisions, onOpenDecisions: onOpenDecisions)
                 }
                 LimitsSection(subs: orderedSubs, now: now, swap: snap.swap)
                 SetupSection(setup: snap.setup, onFix: onFixSetup)
