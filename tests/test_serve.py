@@ -895,19 +895,20 @@ def test_launch_runs_the_setup_check_once_and_does_not_wait_for_it(
                  "poll_activity_once", "poll_decisions_once"):
         monkeypatch.setattr(HudDaemon, name, lambda self: None)
     checks = threading.Semaphore(0)
-    finish = threading.Event()
+    finish, ended = threading.Event(), threading.Event()
 
     def slow_check():
         checks.release()
         finish.wait(5)
+        ended.set()
 
     monkeypatch.setattr(serve_module, "collect_setup", slow_check)
-    seen_while_serving: list[bool] = []
+    ended_before_serving: list[bool] = []
 
     class _Server:
         def serve_forever(self):
             assert checks.acquire(timeout=5)
-            seen_while_serving.append(finish.is_set())
+            ended_before_serving.append(ended.is_set())
             finish.set()
 
         def shutdown(self): pass
@@ -915,5 +916,5 @@ def test_launch_runs_the_setup_check_once_and_does_not_wait_for_it(
 
     monkeypatch.setattr(serve_module, "make_server", lambda *args: _Server())
     serve_module.serve()
-    assert seen_while_serving == [False]  # the server was up while the check ran
+    assert ended_before_serving == [False]  # the server was up while the check ran
     assert not checks.acquire(timeout=0.2)  # and there was only one check
