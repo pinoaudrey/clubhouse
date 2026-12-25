@@ -387,7 +387,8 @@ def _cswap_fallback(subscriptions, by_id, index, swap, now, soonest) -> tuple:
     for account in swap.get("accounts", []):
         org = account.get("organization_uuid") or ""
         reading = readings.get(org)
-        if not org or org in by_org or reading is None:
+        # A tree whose first reading is still pending has no card yet, so cswap's stays.
+        if not org or by_org.get(org) in by_id or reading is None:
             continue
         sub_id = f"claude-{org[:8]}"
         entry, soonest = _subscription_entry(

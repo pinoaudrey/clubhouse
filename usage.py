@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
@@ -266,7 +267,7 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
     which means the account genuinely needs `claude auth login`."""
     if not creds.refresh_token:
         return None
-    payload = _post_json(CLAUDE_OAUTH_TOKEN_URL, {
+    payload = _post_refresh(CLAUDE_OAUTH_TOKEN_URL, {
         "grant_type": "refresh_token",
         "refresh_token": creds.refresh_token,
         "client_id": CLAUDE_OAUTH_CLIENT_ID,
@@ -290,7 +291,7 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
         oauth["scopes"] = payload["scope"].split()
 
     refreshed = replace(creds, oauth=oauth)
-    if not _persist_credentials(refreshed):
+    if not _save_credentials(refreshed):
         # Non-fatal for this read, but the next process start would fall back to
         # the stale entry, so say so rather than failing silently.
         print("agenthud: refreshed a Claude token but could not write it back", file=sys.stderr)
@@ -338,6 +339,46 @@ def _parse_claude_usage(payload: dict) -> list[UsageWindow]:
     if not windows and isinstance(spend, dict) and spend.get("percent") is not None:
         windows.append(UsageWindow(label="spend", pct=float(spend["percent"])))
     return windows
+
+
+# One Keychain call at a time, so a locked Keychain asks for one unlock after
+# another. Reentrant, because a save can read the entry again.
+_keychain_lock = threading.RLock()
+# The token service takes each refresh token once. Two trees can hold copies of
+# one login, so in one poll the second tree gets the reply that the first one got.
+# Per refresh token: a lock, then that reply. None when no poll runs.
+_poll_refreshes: dict[str, tuple[threading.Lock, list[dict]]] | None = None
+
+
+def _in_turn(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _keychain_lock:  # the call's own timeout starts after this wait
+            return fn(*args, **kwargs)
+    return call
+
+
+_keychain_claude_credentials = _in_turn(_keychain_claude_credentials)
+
+
+def _save_credentials(creds: ClaudeCredentials) -> bool:
+    if creds.file_path is not None:
+        return _persist_credentials(creds)
+    with _keychain_lock:
+        return _persist_credentials(creds)
+
+
+def _post_refresh(url: str, body: dict) -> dict | None:
+    if _poll_refreshes is None:
+        return _post_json(url, body)
+    lock, replies = _poll_refreshes.setdefault(body["refresh_token"], (threading.Lock(), []))
+    with lock:
+        if replies:
+            return replies[0]
+        reply = _post_json(url, body)
+        if isinstance(reply, dict) and reply.get("access_token"):
+            replies.append(reply)
+        return reply
 
 
 class RateLimited(Exception):
@@ -668,16 +709,18 @@ def collect_usage(
     answers. `fetched_at` is one time for the whole call, so the pace of the
     other cards does not move with each answer.
 
-    Trees of one organization can share a refresh token, which works only once,
-    so one reader takes them in sequence. So do trees that name no organization,
-    and trees that reach one credentials file, whatever organization each names."""
+    One reader takes the trees of one organization in sequence, and the trees
+    that reach one credentials file, whatever organization each names. Trees with
+    their login in a file go first, so they never wait for a Keychain prompt."""
     profiles = claude_profiles() if profiles is None else profiles
     fetched_at = datetime.now(timezone.utc)
-    by_org: dict[str | None, list] = {}
-    org_of_file: dict[Path, str | None] = {}
-    for i, profile in enumerate(profiles):
-        org = org_of_file.setdefault((profile.config_dir / ".credentials.json").resolve(),
-                                     profile.org.uuid if profile.org else None)
+    global _poll_refreshes
+    _poll_refreshes = {}
+    by_org: dict[str | int, list] = {}
+    org_of_file: dict[Path, str | int] = {}
+    files = [(profile.config_dir / ".credentials.json").resolve() for profile in profiles]
+    for i, profile in sorted(enumerate(profiles), key=lambda item: not files[item[0]].is_file()):
+        org = org_of_file.setdefault(files[i], profile.org.uuid if profile.org else i)
         by_org.setdefault(org, []).append(
             (i, lambda p=profile: fetch_claude_usages([p], force=force)[0]))
     local = [(len(profiles), fetch_codex_usage), (len(profiles) + 1, fetch_opencode_usage)]
@@ -711,6 +754,7 @@ def collect_usage(
             except Exception as err:  # a full disk, say
                 exc = err
         failure = failure or exc
+    _poll_refreshes = None
     if failure:  # raised last, so one failure does not hide the other sources
         raise failure
     return usages, fetched_at

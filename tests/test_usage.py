@@ -699,7 +699,7 @@ def test_codex_usage_uses_the_newest_rate_limit_event_not_the_newest_file(tmp_pa
 
 
 def test_collect_usage_reads_orgs_in_parallel_and_one_org_in_sequence(monkeypatch: pytest.MonkeyPatch):
-    """Trees of one organization can share a refresh token that works only once."""
+    """Trees that name no organization are not taken for one account."""
     import usage as usage_module
     from subscriptions import ClaudeOrg
     from usage import ClaudeProfile, ToolUsage
@@ -708,16 +708,16 @@ def test_collect_usage_reads_orgs_in_parallel_and_one_org_in_sequence(monkeypatc
         return ClaudeProfile(label=name, config_dir=Path("/x") / name, org=org and ClaudeOrg(uuid=org))
 
     profiles = [tree("a1", "A"), tree("b", "B"), tree("a2", "A"), tree("n1", None), tree("n2", None)]
-    together = threading.Barrier(3)  # passes only when A, B, and the unnamed trees overlap
-    active: list[str | None] = []
+    together = threading.Barrier(4)  # passes only when A, B, and both unnamed trees overlap
+    active: list[str] = []
     overlaps = []
 
     def fetch(profile, force=False):
-        org = profile.org.uuid if profile.org else None
+        org = profile.org.uuid if profile.org else profile.label
         if org in active:
             overlaps.append(profile.label)
         active.append(org)
-        if profile.label in ("a1", "b", "n1"):
+        if profile.label in ("a1", "b", "n1", "n2"):
             together.wait(10)
         active.remove(org)
         return ToolUsage(tool="claude", plan=profile.label)
@@ -733,6 +733,164 @@ def test_collect_usage_reads_orgs_in_parallel_and_one_org_in_sequence(monkeypatc
     assert [u.tool for u in usages[5:]] == ["codex", "opencode"]
     assert len(seen) == len(usages)
     assert {at for _, at in seen} == {fetched_at}
+
+
+def _accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str, **stored):
+    """One tree per name, each on its own organization. `stored` names the trees
+    that keep their login in a file, and holds the text of that file."""
+    import usage as usage_module
+    from subscriptions import ClaudeOrg
+
+    usage_module._claude_cache.clear()
+    monkeypatch.setattr(usage_module, "fetch_codex_usage", lambda: usage_module.ToolUsage(tool="codex"))
+    monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: usage_module.ToolUsage(tool="opencode"))
+    for name in names:
+        (tmp_path / name).mkdir()
+        if name in stored:
+            (tmp_path / name / ".credentials.json").write_text(stored[name])
+    return usage_module, [
+        usage_module.ClaudeProfile(label=name, config_dir=tmp_path / name, org=ClaudeOrg(uuid=name))
+        for name in names
+    ]
+
+
+def _login(**kw) -> str:
+    return json.dumps({"claudeAiOauth": {"accessToken": "tok", "refreshToken": "R0", **kw}})
+
+
+def test_keychain_reads_take_turns_while_network_reads_overlap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A locked Keychain must ask for one unlock after another."""
+    names = ("a", "b", "c")
+    usage_module, profiles = _accounts(tmp_path, monkeypatch, *names)
+    inside, overlaps, first_inside, go = [], [], threading.Event(), threading.Event()
+
+    def security(args, **kw):
+        if inside:
+            overlaps.append(args)
+        inside.append(args)
+        first_inside.set()
+        assert go.wait(10)
+        inside.remove(args)
+        return usage_module.subprocess.CompletedProcess(args, 0, _login(), "")
+
+    together = threading.Barrier(3)  # passes only when all three requests overlap
+
+    def request(token, plan):
+        together.wait(10)
+        return usage_module.ToolUsage(tool="claude", windows=[usage_module.UsageWindow("5h", 1.0)])
+
+    monkeypatch.setattr(usage_module.subprocess, "run", security)
+    monkeypatch.setattr(usage_module, "_claude_usage_from_token", request)
+    out = []
+    poll = threading.Thread(target=lambda: out.extend(usage_module.collect_usage(profiles)[0]), daemon=True)
+    poll.start()
+    assert first_inside.wait(10)
+    poll.join(0.05)  # room for a second read to start, if nothing stops it
+    go.set()
+    poll.join(10)
+    assert not overlaps
+    assert [len(u.windows) for u in out[:3]] == [1, 1, 1]
+
+
+def test_a_keychain_save_waits_for_a_keychain_read_but_a_file_save_does_not(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+    from usage import ClaudeCredentials
+
+    reading, answered, saved = threading.Event(), threading.Event(), threading.Event()
+
+    def security(args, **kw):
+        if "find-generic-password" in args:
+            reading.set()
+            assert answered.wait(10)
+        else:
+            assert answered.is_set()
+            saved.set()
+        return usage_module.subprocess.CompletedProcess(args, 0, _login(), "")
+
+    monkeypatch.setattr(usage_module.subprocess, "run", security)
+    oauth = json.loads(_login())["claudeAiOauth"]
+    prompt = threading.Thread(target=usage_module._keychain_claude_credentials, daemon=True)
+    prompt.start()
+    assert reading.wait(10)
+    assert usage_module._save_credentials(ClaudeCredentials(oauth=oauth, file_path=tmp_path / "c.json"))
+    save = threading.Thread(target=usage_module._save_credentials, daemon=True,
+                            args=(ClaudeCredentials(oauth=oauth, keychain_service="svc"),))
+    save.start()
+    save.join(0.05)  # room for the save to start, if nothing stops it
+    assert not saved.is_set()
+    answered.set()
+    assert saved.wait(10)
+    prompt.join(10)
+    save.join(10)
+
+
+@pytest.mark.parametrize("org", ["own", "same", None])
+def test_a_hung_keychain_does_not_hold_back_a_login_in_a_file_or_codex(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, org):
+    from subscriptions import ClaudeOrg
+
+    usage_module, profiles = _accounts(tmp_path, monkeypatch, "keychain", "file", file=_login())
+    if org != "own":
+        for profile in profiles:
+            profile.org = org and ClaudeOrg(uuid=org)
+    prompt, answered = threading.Event(), threading.Event()
+
+    def security(args, **kw):
+        prompt.set()
+        assert answered.wait(10)
+        return usage_module.subprocess.CompletedProcess(args, 1, "", "")
+
+    monkeypatch.setattr(usage_module.subprocess, "run", security)
+    monkeypatch.setattr(usage_module, "_claude_usage_from_token", lambda token, plan: usage_module.ToolUsage(
+        tool="claude", windows=[usage_module.UsageWindow("5h", 1.0)]))
+    seen, others = [], threading.Event()
+
+    def on_reading(usage, at):
+        seen.append(Path(usage.config_dir).name or usage.tool)
+        if {"file", "codex"} <= set(seen):
+            others.set()
+
+    poll = threading.Thread(target=usage_module.collect_usage, args=(profiles,),
+                            kwargs={"on_reading": on_reading}, daemon=True)
+    poll.start()
+    assert others.wait(10)
+    assert prompt.wait(10)
+    assert "keychain" not in seen
+    answered.set()
+    poll.join(10)
+    assert "keychain" in seen
+
+
+def test_two_copies_of_one_login_refresh_it_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Read in parallel, either copy could lose the race and be signed out, the
+    default tree included."""
+    login = _login(expiresAt=1000)
+    usage_module, profiles = _accounts(tmp_path, monkeypatch, "a", "b", a=login, b=login)
+    posts = []
+    started = threading.Barrier(2)
+    real_refresh = usage_module._refresh_claude_token
+
+    def refresh(creds):
+        started.wait(10)  # both trees have read the same token by now
+        return real_refresh(creds)
+
+    def post(url, body, timeout=10):
+        posts.append(body["refresh_token"])
+        if len(posts) > 1:
+            return None  # a used token is refused
+        return {"access_token": "new", "refresh_token": "R1", "expires_in": 28800}
+
+    monkeypatch.setattr(usage_module, "_refresh_claude_token", refresh)
+    monkeypatch.setattr(usage_module, "_post_json", post)
+    monkeypatch.setattr(usage_module, "_claude_usage_from_token", lambda token, plan: usage_module.ToolUsage(
+        tool="claude", windows=[usage_module.UsageWindow("5h", 1.0)]))
+    usages, _ = usage_module.collect_usage(profiles)
+    assert posts == ["R0"]
+    assert [len(u.windows) for u in usages[:2]] == [1, 1]
+    for name in ("a", "b"):
+        stored = json.loads((tmp_path / name / ".credentials.json").read_text())["claudeAiOauth"]
+        assert (stored["accessToken"], stored["refreshToken"]) == ("new", "R1")
 
 
 def test_collect_usage_reads_trees_that_share_a_credentials_file_in_sequence(

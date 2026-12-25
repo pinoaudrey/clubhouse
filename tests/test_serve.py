@@ -662,6 +662,73 @@ def test_a_tree_that_changed_accounts_never_shows_the_old_numbers_under_the_new_
     assert daemon.cards() == [("Claude B", 30.0), ("Codex", 30.0)]
 
 
+def test_a_switch_during_a_poll_is_read_again_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "C")
+    gate = sources.hold("t1")
+    slot = {"active_slot": 1, "accounts": []}
+    monkeypatch.setattr(serve_module, "collect_swap", lambda: dict(slot))
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_swap_once()
+    loop = _in_thread(lambda: daemon._loop(daemon.poll_usage_once, 60, daemon._usage_due))
+    try:
+        daemon.wait_for([("Claude A", 60.0), ("Codex", 60.0)])
+        slot["active_slot"] = 2
+        sources.profiles[0] = replace(sources.profiles[0], org=ClaudeOrg(uuid="B", name="B"))
+        sources.pct = 70.0
+        daemon.poll_swap_once()
+        gate.set()  # t1 took its number before the switch
+        daemon.wait_for([("Claude B", 30.0), ("Claude C", 30.0), ("Codex", 30.0)])
+    finally:
+        gate.set()
+        daemon.stop()
+        loop.join(10)
+    assert not loop.is_alive()
+
+
+def test_stop_during_a_poll_ends_the_loop_after_that_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A")
+    gate = sources.hold("t0")
+    daemon = _Watched(tmp_path / "hud.json")
+    loop = _in_thread(lambda: daemon._loop(daemon.poll_usage_once, 60, daemon._usage_due))
+    daemon.wait_for([("Codex", 60.0)])
+    daemon.stop()
+    gate.set()
+    loop.join(10)
+    assert not loop.is_alive()
+    assert daemon.cards() == [("Claude A", 60.0), ("Codex", 60.0)]
+
+
+def test_a_tree_that_disappears_takes_only_its_own_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B")
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+    del sources.profiles[1]
+    daemon.poll_usage_once()
+    assert daemon.cards() == [("Claude A", 60.0), ("Codex", 60.0)]
+
+
+def test_a_new_tree_keeps_the_card_cswap_gave_its_account_until_it_answers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B")
+    tree_b = sources.profiles.pop()
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon._swap = {
+        "accounts": [{"slot": 2, "organization_uuid": "B", "alias": "b", "active": False}],
+        "readings": {"B": ToolUsage(tool="claude", windows=[UsageWindow("5h", 10.0)])}}
+    daemon.poll_usage_once()
+    assert ("Claude B", 90.0) in daemon.cards()
+    daemon.seen.clear()
+
+    sources.profiles.append(tree_b)
+    gate = sources.hold("t1")
+    poll = _in_thread(daemon.poll_usage_once)
+    daemon.wait_for([("Claude A", 60.0), ("Codex", 60.0), ("Claude B", 90.0)])
+    gate.set()
+    poll.join(10)
+    assert all("Claude B" in [label for label, _ in cards] for cards in daemon.seen)
+    assert ("Claude B", 60.0) in daemon.cards()
+
+
 def test_a_label_does_not_change_when_the_next_account_answers(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Two organizations on one plan are told apart by name, from the first answer on."""
