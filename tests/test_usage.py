@@ -651,8 +651,7 @@ def servers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 OFFLINE = urllib.error.URLError(OSError("nodename nor servname provided"))
 
 
-@pytest.mark.parametrize("failure", [OFFLINE, TimeoutError("timed out"), ConnectionResetError()])
-def test_a_refresh_while_offline_is_not_a_sign_out(servers, failure):
+def test_a_refresh_while_offline_is_not_a_sign_out(servers):
     """A Mac that wakes before its Wi-Fi: the login expired overnight and the
     refresh cannot be sent. That says nothing about the login."""
     import usage as usage_module
@@ -660,7 +659,7 @@ def test_a_refresh_while_offline_is_not_a_sign_out(servers, failure):
     profile = servers.sign_in(expires_in=3600)
     usage_module.fetch_claude_usage_for(profile)
     servers.sign_in(expires_in=-60)
-    servers.token = failure
+    servers.token = OFFLINE
 
     offline = usage_module.fetch_claude_usage_for(profile, force=True)
     assert offline.windows[0].pct == 40.0  # the last reading stays
@@ -687,33 +686,154 @@ def test_a_refused_refresh_signs_out_and_sits_out(servers, code):
     assert left > usage_module.AUTH_FAILURE_COOLDOWN_SECONDS - 60
 
 
-@pytest.mark.parametrize("answer", [500, 503, 408, b"<html>", b"[]", b"null", {"token_type": "bearer"}])
-def test_a_token_server_error_is_not_a_sign_out(servers, answer):
+@pytest.mark.parametrize("answer", [
+    500, 503, 408, 302, b"<html>", b"[]", b"null", {"token_type": "bearer"},
+    TimeoutError("timed out"), ConnectionResetError()])
+def test_a_refresh_with_no_clear_answer_waits_as_long_as_a_refusal(servers, answer):
+    """The service may have replaced the refresh token before the answer was
+    lost, so the old one is not sent again soon. It is not called a sign-out."""
     import usage as usage_module
 
     profile = servers.sign_in()
     servers.token = answer
     failed = usage_module.fetch_claude_usage_for(profile)
-    assert failed.error == usage_module.SIGN_IN_SERVICE_ERROR
-    assert not failed.network_failed  # the server answered: no early retry
-    assert usage_module._cache_entry(profile).cooldown_until == 0.0
+    assert failed.error.startswith(("no answer from the sign-in", "sign-in service error"))
+    assert failed.error.endswith("retry 15m") and not failed.network_failed
+
+    usage_module.fetch_claude_usage_for(profile, force=True)
+    assert servers.calls == ["token"]
+    left = usage_module._cache_entry(profile).cooldown_until - time.monotonic()
+    assert left > usage_module.AUTH_FAILURE_COOLDOWN_SECONDS - 60
 
 
-def test_a_429_from_the_token_endpoint_backs_off_like_one_from_usage(servers):
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "0"}, {"Retry-After": "45"}])
+def test_a_429_from_the_token_endpoint_waits_as_long_as_a_refusal(servers, headers):
     import usage as usage_module
 
     profile = servers.sign_in()
-    servers.token = 429
+    servers.token, servers.headers = 429, headers
     limited = usage_module.fetch_claude_usage_for(profile)
-    assert limited.error == "rate limited · retry 2m" and not limited.network_failed
+    assert limited.error == "rate limited · retry 15m" and not limited.network_failed
 
-    entry = usage_module._cache_entry(profile)
-    assert entry.backoff == usage_module.RATE_LIMIT_BACKOFF_START
     usage_module.fetch_claude_usage_for(profile, force=True)
     assert servers.calls == ["token"]
 
-    entry.cooldown_until, servers.headers = 0.0, {"Retry-After": "45"}
-    assert usage_module.fetch_claude_usage_for(profile).error == "rate limited · retry 45s"
+
+def test_a_short_retry_after_does_not_outrun_the_normal_poll(servers):
+    """Another account's early retry must not ask a rate-limited one again."""
+    import usage as usage_module
+
+    profile = servers.sign_in(expires_in=3600)
+    servers.usage, servers.headers = 429, {"Retry-After": "0"}
+    first = usage_module.fetch_claude_usage_for(profile)
+    again = usage_module.fetch_claude_usage_for(profile)
+    assert servers.calls == ["usage"]
+    assert "rate limited" in first.error and "rate limited" in again.error
+
+    usage_module._cache_entry(profile).held_until -= 180  # the next normal poll
+    servers.usage = {"five_hour": {"utilization": 41.0}}
+    assert usage_module.fetch_claude_usage_for(profile).windows[0].pct == 41.0
+
+
+@pytest.mark.parametrize("usage_answer", [OFFLINE, {"five_hour": {"utilization": 40.0}}])
+def test_a_login_that_was_not_saved_is_not_refreshed_again_early(servers, monkeypatch, usage_answer):
+    """The next read finds the old refresh token on disk and would spend it again."""
+    import usage as usage_module
+
+    monkeypatch.setattr(usage_module, "_persist_credentials", lambda creds: False)
+    profile = servers.sign_in()
+    servers.usage = usage_answer
+    first = usage_module.fetch_claude_usage_for(profile)
+    assert not first.network_failed
+    entry = usage_module._cache_entry(profile)
+    entry.fetched_at -= usage_module.USAGE_CACHE_TTL_SECONDS + 1
+    usage_module.fetch_claude_usage_for(profile)
+    assert servers.calls == ["token", "usage"]
+
+
+@pytest.fixture
+def raw_server(monkeypatch: pytest.MonkeyPatch):
+    """Start a real socket server. It reads one whole POST, sends `reply`, then
+    closes, or holds the connection open. Returns its port and what it received."""
+    import socket
+    import threading
+
+    monkeypatch.setenv("no_proxy", "*")
+    released, listeners = threading.Event(), []
+
+    def start(reply=b"", hold=False, read=True):
+        listener = socket.create_server(("127.0.0.1", 0))
+        listeners.append(listener)
+        received = []
+
+        def serve_one():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                if read:
+                    data = b""
+                    while not data.endswith(b"}"):
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            return
+                        data += chunk
+                    received.append(data)
+                conn.sendall(reply)
+                if hold:
+                    released.wait(5)
+
+        threading.Thread(target=serve_one, daemon=True).start()
+        return listener.getsockname()[1], received
+
+    yield start
+    released.set()
+    for listener in listeners:
+        listener.close()
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize("case", ["refused port", "unknown host", "stalled TLS handshake"])
+def test_a_request_that_was_never_sent_is_safe_to_repeat(raw_server, case):
+    import usage as usage_module
+
+    if case == "refused port":
+        url = f"http://127.0.0.1:{_free_port()}/"
+    elif case == "unknown host":
+        url = "http://no-such-host.invalid/"
+    else:
+        url = f"https://127.0.0.1:{raw_server(hold=True, read=False)[0]}/"
+    with pytest.raises(usage_module.TransientFailure) as exc:
+        usage_module._post_json(url, {"a": 1}, timeout=0.5)
+    assert exc.value.network
+
+
+@pytest.mark.parametrize("reply, hold", [
+    (b"", True),  # never answers
+    (b"", False),  # closes after the request
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{\"access", False),  # cut body
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{\"access", True),  # stalled body
+    (b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n<html>", False),  # not JSON
+    (b"not http at all\r\n\r\n", False),
+    (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%d/\r\nContent-Length: 0\r\n\r\n", False),
+])
+def test_a_request_that_was_sent_is_never_called_safe_to_repeat(raw_server, reply, hold):
+    """A redirect to a dead address is here too: the first address answered."""
+    import usage as usage_module
+
+    if b"%d" in reply:
+        reply = reply % _free_port()
+    port, received = raw_server(reply, hold)
+    with pytest.raises(usage_module.AuthExpired):
+        usage_module._post_json(f"http://127.0.0.1:{port}/", {"a": 1}, timeout=0.5)
+    assert received[0].endswith(b'{"a": 1}')
 
 
 def test_only_a_lost_connection_to_the_usage_endpoint_asks_for_an_early_retry(servers):
@@ -724,16 +844,19 @@ def test_only_a_lost_connection_to_the_usage_endpoint_asks_for_an_early_retry(se
     lost = usage_module.fetch_claude_usage_for(profile)
     assert lost.error == usage_module.NO_NETWORK and lost.network_failed
 
-    for answer in (500, 403, 429, b"<html>"):
+    # An answer, or a request the server may have got.
+    for answer in (500, 403, 429, b"<html>", TimeoutError("timed out"), ConnectionResetError()):
         usage_module._claude_cache.clear()
         servers.usage = answer
         assert not usage_module.fetch_claude_usage_for(profile).network_failed
 
-    # A 401, then no network for the refresh: a retry would send the refused token again.
+    # A 401, then no network for the refresh: a retry would send the refused token
+    # again, so it waits as long as a refusal.
     usage_module._claude_cache.clear()
     servers.usage, servers.token = 401, OFFLINE
     refused = usage_module.fetch_claude_usage_for(profile)
     assert refused.error == usage_module.NO_NETWORK and not refused.network_failed
+    assert usage_module._cache_entry(profile).cooldown_until > time.monotonic() + 800
 
 
 def test_an_early_retry_asks_only_the_accounts_that_lost_the_network(servers):

@@ -58,10 +58,11 @@ RATE_LIMIT_BACKOFF_MAX = 900.0  # doubles per repeat 429, capped at 15 minutes
 # A credential that needs a human can't heal on the next poll, and re-firing a
 # dead token every few minutes is exactly what earns the account a 429. Sit out.
 AUTH_FAILURE_COOLDOWN_SECONDS = 900.0
-# An error the server answered with (a 500, say) waits for the next normal poll.
-# Without this, an early retry for an account that lost the network would ask
-# again for this one too. Just under the daemon's 180 second poll interval.
-SERVER_ERROR_HOLD_SECONDS = 170.0
+# An account that did reach a server waits for the next normal poll after an
+# error, a rate limit, or a token refresh. Without this, an early retry for an
+# account that lost the network would ask again for this one too. Just under the
+# daemon's 180 second poll interval.
+ANSWERED_HOLD_SECONDS = 170.0
 
 # Claude Code's own OAuth client and token endpoint, read out of the 2.1.x
 # binary's string table rather than from memory. Access tokens live ~8 hours and
@@ -107,8 +108,8 @@ class ToolUsage:
     # set when the bars come from cache rather than a live call (e.g. we're in a
     # rate-limit cooldown); the renderer shows it next to the bars.
     stale: str = ""
-    # This attempt got no answer because of the network, so it is worth another
-    # try before the next poll. Never set for an HTTP answer from the endpoint.
+    # The request never left this machine because of the network, so it is worth
+    # another try before the next poll. Never set once a server may have got it.
     network_failed: bool = False
 
 
@@ -249,10 +250,22 @@ def _persist_credentials(creds: ClaudeCredentials) -> bool:
     return out.returncode == 0
 
 
+def _never_sent(exc: Exception, req: urllib.request.Request) -> bool:
+    """True when the server cannot have received the whole request. urllib wraps
+    a failure to connect or to send in URLError. A failure while it waits for the
+    answer, or reads it, is raised unwrapped. A redirect is an answer, whatever
+    happens on the way to the new address."""
+    return isinstance(exc, urllib.error.URLError) and not hasattr(req, "redirect_dict")
+
+
 def _post_json(url: str, body: dict, timeout: float = 10) -> dict | None:
-    """POST a JSON body and decode the JSON reply, or None when the server
-    refused the request (4xx). Raises RateLimited on a 429, and TransientFailure
-    when there was no answer or one that says nothing about the request."""
+    """POST a token request and decode the JSON reply, or None when the server
+    refused it (4xx).
+
+    Raises TransientFailure when the request was never sent, which is safe to
+    repeat at once. When it was sent and no clear answer came back, the server
+    may already have replaced the refresh token, so AuthExpired or RateLimited
+    keeps the account waiting as long as a refusal does."""
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),
@@ -267,23 +280,26 @@ def _post_json(url: str, body: dict, timeout: float = 10) -> dict | None:
             return json.loads(resp.read().decode()) or {}  # never None: that means refused
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
-            raise RateLimited(_retry_after_seconds(exc.headers)) from exc
+            wait = _retry_after_seconds(exc.headers) or 0.0
+            raise RateLimited(max(wait, AUTH_FAILURE_COOLDOWN_SECONDS)) from exc
         if 400 <= exc.code < 500 and exc.code != 408:  # 408 is a timeout, not a refusal
             return None
-        raise TransientFailure(SIGN_IN_SERVICE_ERROR) from exc
+        raise AuthExpired(SIGN_IN_SERVICE_ERROR) from exc
     except _NETWORK_ERRORS as exc:
+        if not _never_sent(exc, req):
+            raise AuthExpired(SIGN_IN_NO_ANSWER) from exc
         if _is_bad_certificate(exc):
             raise TransientFailure(BAD_CERTIFICATE) from exc
         raise TransientFailure(NO_NETWORK, network=True) from exc
     except ValueError as exc:  # an answer that is not JSON
-        raise TransientFailure(SIGN_IN_SERVICE_ERROR) from exc
+        raise AuthExpired(SIGN_IN_SERVICE_ERROR) from exc
 
 
 def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
     """Mint a fresh access token from the stored refresh token and persist the
     result. None when there's nothing to refresh with or the grant is refused,
     which means the account genuinely needs `claude auth login`. Raises
-    TransientFailure or RateLimited when the server did not decide.
+    like _post_json when the server did not decide.
 
     A connection can also drop after the server has rotated the refresh token.
     The new one is then lost, so the next try is refused and says signed out."""
@@ -298,7 +314,7 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
         return None
     access = payload.get("access_token") if isinstance(payload, dict) else None
     if not access:
-        raise TransientFailure(SIGN_IN_SERVICE_ERROR)
+        raise AuthExpired(SIGN_IN_SERVICE_ERROR)
 
     oauth = dict(creds.oauth)
     oauth["accessToken"] = access
@@ -380,7 +396,9 @@ class Unauthorized(Exception):
 
 
 NO_NETWORK = "no network · retries by itself"
-SIGN_IN_SERVICE_ERROR = "sign-in service error · retries by itself"
+NO_ANSWER = "no answer from the server · retries by itself"
+SIGN_IN_NO_ANSWER = "no answer from the sign-in service · retry {wait}"
+SIGN_IN_SERVICE_ERROR = "sign-in service error · retry {wait}"
 # No answer, or one cut off on the way: DNS, refused, reset, TLS, timeout.
 # HTTPError is an OSError too, so catch it first.
 _NETWORK_ERRORS = (OSError, http.client.HTTPException)
@@ -394,8 +412,8 @@ def _is_bad_certificate(exc: Exception) -> bool:
 
 
 class TransientFailure(Exception):
-    """A token refresh failed in a way that says nothing about the account, so
-    it earns no cooldown. `network` is True when a sooner retry is worth it."""
+    """A token refresh was never sent, so the refresh token is untouched and it
+    earns no cooldown. `network` is True when a sooner retry is worth it."""
 
     def __init__(self, message: str, network: bool = False):
         super().__init__(message)
@@ -403,8 +421,9 @@ class TransientFailure(Exception):
 
 
 class AuthExpired(Exception):
-    """The account can't be read without a human: no credentials, or a refresh
-    the server refused. Carries the message shown on the row."""
+    """The account sits out: no credentials, a refresh the server refused, or a
+    refresh with no clear answer. Carries the message shown on the row, where
+    "{wait}" stands for the time left."""
 
 
 @dataclass
@@ -418,7 +437,7 @@ class _ProfileCache:
     # Why we're sitting out, as a marker template; "{wait}" (when present) is
     # filled with the time left so a rate limit can count itself down.
     cooldown_reason: str = ""
-    # What to serve after the server answered with an error, and until when.
+    # What to serve instead of an early second request, and until when.
     held: ToolUsage | None = None
     held_until: float = 0.0
     # The organization these readings belong to. A tree can change accounts
@@ -499,6 +518,8 @@ def _claude_usage_from_token(token: str, plan: str) -> ToolUsage:
     except _NETWORK_ERRORS as exc:
         if _is_bad_certificate(exc):
             return ToolUsage(tool="claude", plan=plan, error=BAD_CERTIFICATE)
+        if not _never_sent(exc, req):
+            return ToolUsage(tool="claude", plan=plan, error=NO_ANSWER)
         return ToolUsage(tool="claude", plan=plan, error=NO_NETWORK, network_failed=True)
     except Exception as exc:  # network down, DNS, timeout
         return ToolUsage(tool="claude", plan=plan, error=str(exc)[:60])
@@ -520,22 +541,24 @@ def _refreshed_or_signed_out(creds: ClaudeCredentials) -> ClaudeCredentials:
     return fresh
 
 
-def _read_claude_usage(profile: ClaudeProfile) -> ToolUsage:
+def _read_claude_usage(profile: ClaudeProfile) -> tuple[ToolUsage, bool]:
     """One live reading for a profile, renewing the OAuth token when it needs
     it. Raises RateLimited or AuthExpired for the caller to turn into a
     cooldown, and TransientFailure when the token could not be renewed yet;
-    anything else comes back as a ToolUsage with .error set."""
+    anything else comes back as a ToolUsage with .error set. The second value is
+    True when the reading cost a token refresh."""
     creds = _profile_credentials(profile)
     if creds is None:
         raise AuthExpired("unlock Keychain or sign in to Claude Code")
 
     # Claude Code only renews a token when it makes its own call, so an account
     # left idle has a dead one on disk. Spend the refresh, not a doomed request.
-    if creds.expired():
+    renewed = creds.expired()
+    if renewed:
         creds = _refreshed_or_signed_out(creds)
 
     try:
-        return _claude_usage_from_token(creds.token, creds.plan)
+        return _claude_usage_from_token(creds.token, creds.plan), renewed
     except Unauthorized:
         # The stored expiry lied: revoked, or rotated by another tool. One
         # refresh, one retry, then we accept that a human has to step in.
@@ -543,10 +566,10 @@ def _read_claude_usage(profile: ClaudeProfile) -> ToolUsage:
             creds = _refreshed_or_signed_out(creds)
         except TransientFailure as exc:
             # The next try sends the same refused token to the usage endpoint
-            # first, so it must wait for the normal poll.
-            raise TransientFailure(str(exc)) from exc
+            # first, and repeating that is what earns a 429.
+            raise AuthExpired(str(exc)) from exc
         try:
-            return _claude_usage_from_token(creds.token, creds.plan)
+            return _claude_usage_from_token(creds.token, creds.plan), True
         except Unauthorized as exc:
             raise AuthExpired(SIGNED_OUT) from exc
 
@@ -567,27 +590,36 @@ def fetch_claude_usage_for(profile: ClaudeProfile, force: bool = False) -> ToolU
     if not force and entry.held is not None and now < entry.held_until:
         return _copy(entry.held)
 
+    entry.held = None
+    renewed = False
     try:
-        usage = _read_claude_usage(profile)
+        usage, renewed = _read_claude_usage(profile)
     except RateLimited as exc:
         entry.backoff = min(max(entry.backoff * 2, RATE_LIMIT_BACKOFF_START), RATE_LIMIT_BACKOFF_MAX)
         wait = exc.retry_after if exc.retry_after is not None else entry.backoff
         entry.cooldown_reason = "rate limited · retry {wait}"
         entry.cooldown_until = now + wait
-        return _serve_cached(entry, _cooldown_marker(entry, now))
+        served = _serve_cached(entry, _cooldown_marker(entry, now))
+        # A short Retry-After can end before the next normal poll.
+        entry.held, entry.held_until = _copy(served), now + ANSWERED_HOLD_SECONDS
+        return served
     except AuthExpired as exc:
         entry.cooldown_reason = str(exc)
         entry.cooldown_until = now + AUTH_FAILURE_COOLDOWN_SECONDS
-        return _serve_cached(entry, str(exc))
+        return _serve_cached(entry, _cooldown_marker(entry, now))
     except TransientFailure as exc:
         usage = ToolUsage(tool="claude", error=str(exc), network_failed=exc.network)
 
-    entry.held = None
+    # A new login that could not be written back is lost after this read, so the
+    # next read refreshes again. That must not happen sooner than the normal poll.
+    early = usage.network_failed and not renewed
     if usage.error:  # transient (network, DNS): retry next poll, don't cache
-        served = replace(_serve_cached(entry, usage.error, plan=usage.plan),
-                         network_failed=usage.network_failed)
-        if not usage.network_failed:
-            entry.held, entry.held_until = _copy(served), now + SERVER_ERROR_HOLD_SECONDS
+        served = replace(_serve_cached(entry, usage.error, plan=usage.plan), network_failed=early)
+    else:
+        served = usage
+    if renewed or (usage.error and not early):
+        entry.held, entry.held_until = _copy(served), now + ANSWERED_HOLD_SECONDS
+    if usage.error:
         return served
     entry.usage, entry.fetched_at = usage, now
     entry.backoff, entry.cooldown_until, entry.cooldown_reason = 0.0, 0.0, ""
