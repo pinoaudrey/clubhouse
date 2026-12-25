@@ -14,6 +14,7 @@ ps, so it polls fast (2s). All polling is thread-based to match the rest of agen
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from dataclasses import is_dataclass, asdict, replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from activity import enrich
 from agents import running_agents
@@ -72,8 +74,8 @@ try:
 except ImportError:
     _pricing = None
 
-# Non-loopback binds break the "localhost only" promise (no auth, permissive
-# CORS), so they're refused unless this escape hatch is explicitly set.
+# Non-loopback binds break the "localhost only" promise (the API has no auth),
+# so they're refused unless this escape hatch is explicitly set.
 _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 _ALLOW_REMOTE_ENV = "AGENTHUD_SERVE_ALLOW_REMOTE"
 
@@ -560,6 +562,7 @@ class HudDaemon:
         self._stop = threading.Event()
         self._usage_due = threading.Event()
         self._threads: list[threading.Thread] = []
+        self._logged_errors: set[tuple[str, str, str]] = set()
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -578,6 +581,28 @@ class HudDaemon:
             self._last_comparable = comparable
         if changed:
             write_snapshot_atomic(self.cache_path, snapshot)
+
+    def run_poll(self, fn) -> None:
+        """Run one poll. A failure is logged the first time, then re-raised.
+
+        The log names the poll, the error type, and the line that failed. It
+        leaves the error's own message out: that text can quote a request
+        header, and the usage requests carry an access token."""
+        try:
+            fn()
+        except Exception as exc:
+            where, tb = "", exc.__traceback__
+            while tb:  # ends on the deepest line in this repo, not in a library
+                source = Path(tb.tb_frame.f_code.co_filename)
+                if source.parent == Path(__file__).parent:
+                    where = f"{source.name}:{tb.tb_lineno}"
+                tb = tb.tb_next
+            error = (fn.__name__, type(exc).__name__, where)
+            if error not in self._logged_errors:
+                self._logged_errors.add(error)
+                print("agenthud serve: {} failed: {} at {}; will retry".format(*error),
+                      file=sys.stderr, flush=True)
+            raise
 
     def poll_usage_once(self) -> None:
         # One discovery, shared: reading the trees twice could hand build_snapshot
@@ -637,7 +662,7 @@ class HudDaemon:
         wake = wake or self._stop
         while not self._stop.is_set():
             try:
-                fn()
+                self.run_poll(fn)
             except Exception:  # a bad poll must never kill the loop
                 pass
             if wake.wait(interval) and wake is not self._stop:
@@ -664,8 +689,12 @@ class HudDaemon:
 
 class _HudHandler(BaseHTTPRequestHandler):
     """GET /v1/hud -> the snapshot; GET /v1/health -> liveness; else 404.
-    CORS is permissive because the bind is loopback-only, so 'anyone' is already
-    just localhost tooling."""
+
+    A loopback bind does not keep web pages out, because the browser that shows
+    them runs on this machine. So no CORS header is sent, which stops a page
+    from reading an answer, and a request must name this server in its Host
+    header, which stops a page whose own domain points here. The Swift app and
+    curl are not browsers, and neither rule affects them."""
 
     protocol_version = "HTTP/1.1"
 
@@ -673,18 +702,29 @@ class _HudHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
         self.end_headers()
         if body:
             self.wfile.write(body)
 
-    def do_OPTIONS(self) -> None:  # noqa: N802 (http.server naming)
-        self._send(204, b"")
+    def _names_this_server(self) -> bool:
+        """True when Host is an IP address, localhost, or the --host value. A
+        numeric address is safe because no domain can stand behind it."""
+        try:
+            host = urlsplit(f"//{self.headers.get('Host', '')}").hostname or ""
+        except ValueError:
+            return False
+        if host in ("localhost", self.server.bind_host.lower()):  # type: ignore[attr-defined]
+            return True
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return True
 
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/v1/hud":
+    def do_GET(self) -> None:  # noqa: N802 (http.server naming)
+        if not self._names_this_server():
+            self._send(403, json.dumps({"error": "unknown host"}).encode())
+        elif self.path == "/v1/hud":
             body = json.dumps(self.server.hud_daemon.snapshot()).encode()  # type: ignore[attr-defined]
             self._send(200, body)
         elif self.path == "/v1/health":
@@ -699,18 +739,19 @@ class _HudHandler(BaseHTTPRequestHandler):
 def make_server(host: str, port: int, daemon: HudDaemon) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), _HudHandler)
     server.hud_daemon = daemon  # type: ignore[attr-defined]
+    server.bind_host = host  # type: ignore[attr-defined]
     return server
 
 
 def _ensure_loopback(host: str) -> None:
     """Refuse a non-loopback bind unless explicitly overridden. The HUD API has no
-    auth and permissive CORS, so exposing it off localhost would hand every
-    subscription reading and running-agent list to the local network."""
+    auth, so exposing it off localhost would hand every subscription
+    reading and running-agent list to the local network."""
     if host in _LOOPBACK_HOSTS or os.environ.get(_ALLOW_REMOTE_ENV) == "1":
         return
     raise SystemExit(
         f"agenthud serve: refusing to bind non-loopback host {host!r}. The HUD API has "
-        f"no authentication and permissive CORS, so it must stay on localhost. Set "
+        f"no authentication, so it must stay on localhost. Set "
         f"{_ALLOW_REMOTE_ENV}=1 to override at your own risk."
     )
 
@@ -728,10 +769,9 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
                   daemon.poll_swap_once, daemon.poll_static_once,
                   daemon.poll_activity_once):
         try:
-            prime()
-        except Exception as exc:
-            print(f"agenthud serve: initial poll failed ({exc}); will retry in the loop",
-                  file=sys.stderr)
+            daemon.run_poll(prime)
+        except Exception:  # run_poll logged it, and the loop retries
+            pass
     daemon.start_polling()
     server = make_server(host, port, daemon)
     print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")

@@ -19,8 +19,10 @@ on the reading side, so an older snapshot still decodes.
 - `GET /v1/hud` returns the snapshot as `application/json`.
 - `GET /v1/health` returns `{"ok": true, "version": 6}`.
 - Any other path returns `404`.
-- The server binds loopback only (default `127.0.0.1:8737`). CORS is permissive
-  (`Access-Control-Allow-Origin: *`) because only localhost can reach it anyway.
+- The server binds loopback only (default `127.0.0.1:8737`). It sends no
+  CORS headers, so a web page in a browser cannot read the snapshot.
+- The `Host` header must be an IP address, `localhost`, or the `--host` value. Any
+  other name returns `403`. Local tools and the Swift app already send one of these.
 - Because the API has no authentication, a non-loopback `--host` (anything other
   than `127.0.0.1`, `::1`, or `localhost`) is refused with a clear error. Set the
   environment variable `AGENTHUD_SERVE_ALLOW_REMOTE=1` to override at your own risk.

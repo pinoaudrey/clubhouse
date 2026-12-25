@@ -3,6 +3,7 @@ propagation, value fallback, and the HTTP endpoints."""
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import threading
@@ -580,7 +581,6 @@ def test_hud_endpoint_serves_the_snapshot(running_server: str):
     with urllib.request.urlopen(f"{running_server}/v1/hud", timeout=5) as resp:
         assert resp.status == 200
         assert resp.headers["Content-Type"] == "application/json"
-        assert resp.headers["Access-Control-Allow-Origin"] == "*"
         snap = json.loads(resp.read().decode())
     assert snap["version"] == 6
     assert [s["provider"] for s in snap["subscriptions"]] == ["claude", "codex"]
@@ -597,6 +597,110 @@ def test_unknown_path_404s(running_server: str):
     with pytest.raises(urllib.error.HTTPError) as exc:
         urllib.request.urlopen(f"{running_server}/v1/nope", timeout=5)
     assert exc.value.code == 404
+
+
+def _get(base: str, headers: dict[str, str], method: str = "GET") -> http.client.HTTPResponse:
+    conn = http.client.HTTPConnection(base.removeprefix("http://"), timeout=5)
+    try:
+        conn.request(method, "/v1/hud", headers=headers)
+        resp = conn.getresponse()
+        resp.body = resp.read()
+        return resp
+    finally:
+        conn.close()
+
+
+def test_a_web_page_gets_no_cors_permission(running_server: str):
+    for method in ("GET", "OPTIONS"):
+        resp = _get(running_server, {"Origin": "https://page.example"}, method)
+        assert not [name for name in resp.headers if name.lower().startswith("access-control-")]
+
+
+def test_a_request_for_another_host_gets_no_snapshot(running_server: str):
+    for host in ("page.example", "page.example:8737", "localhost.page.example",
+                 "127.0.0.1.page.example", "[bad", ""):
+        resp = _get(running_server, {"Host": host})
+        assert (host, resp.status, json.loads(resp.body)) == (host, 403, {"error": "unknown host"})
+
+
+def test_a_request_for_this_host_is_served(running_server: str):
+    for host in ("127.0.0.1:8737", "localhost:8737", "LOCALHOST", "[::1]:8737"):
+        assert (host, _get(running_server, {"Host": host}).status) == (host, 200)
+
+
+def test_the_bind_name_is_a_known_host(tmp_path: Path):
+    """With the remote override, a machine that binds its own name answers to it."""
+    server = make_server("localhost", 0, HudDaemon(cache_path=tmp_path / "hud.json"))
+    server.bind_host = "Studio.example"
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        assert _get(base, {"Host": "studio.example:8737"}).status == 200
+        assert _get(base, {"Host": "other.example"}).status == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------- poll errors
+
+
+class _StopAfter:
+    """Stands in for the wake event: ends the loop after a number of polls."""
+
+    def __init__(self, daemon: HudDaemon, polls: int):
+        self.daemon, self.polls = daemon, polls
+
+    def wait(self, _interval: float) -> bool:
+        self.polls -= 1
+        if not self.polls:
+            self.daemon.stop()
+        return False
+
+
+def test_the_loop_logs_each_distinct_poll_error_once_without_its_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    errors = [ValueError("Bearer secret-1"), ValueError("Bearer secret-2"),
+              KeyError("secret-3"), ValueError("Bearer secret-4")]
+
+    def fail():
+        raise errors.pop(0)
+
+    monkeypatch.setattr(serve_module, "collect_setup", fail)
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    daemon._loop(daemon.poll_setup_once, 0, _StopAfter(daemon, polls=4))
+
+    assert errors == []  # each failure left the loop alive
+    out, err = capsys.readouterr()
+    lines = err.splitlines()
+    assert len(lines) == 2
+    assert "poll_setup_once failed: ValueError at serve.py:" in lines[0]
+    assert "poll_setup_once failed: KeyError at serve.py:" in lines[1]
+    assert "secret" not in out + err
+
+
+def test_a_failed_first_poll_is_logged_without_its_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("poll_usage_once", "poll_setup_once", "poll_static_once",
+                 "poll_activity_once", "poll_decisions_once"):
+        monkeypatch.setattr(HudDaemon, name, lambda self: None)
+
+    def fail():
+        raise ValueError("Bearer secret")
+
+    monkeypatch.setattr(serve_module, "collect_swap", fail)
+    monkeypatch.setattr(HudDaemon, "start_polling", lambda self: None)
+    server = SimpleNamespace(serve_forever=lambda: None, shutdown=lambda: None,
+                             server_close=lambda: None)
+    monkeypatch.setattr(serve_module, "make_server", lambda *args: server)
+    serve_module.serve()
+
+    out, err = capsys.readouterr()
+    assert err.count("poll_swap_once failed: ValueError") == 1
+    assert "secret" not in out + err
 
 
 # ---------------------------------------------------------------- loopback guard
