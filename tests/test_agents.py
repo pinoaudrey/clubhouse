@@ -211,6 +211,16 @@ def test_running_agents_joins_claude_records_and_the_ps_scan(tmp_path: Path, mon
     assert agents[1].cwd == "/Users/you/Repos/api" and agents[1].surface == "terminal"
 
 
+def test_a_directory_read_while_a_process_starts_is_not_kept(monkeypatch: pytest.MonkeyPatch):
+    import agents as agents_module
+
+    cwds = iter(["/Users/you", "/Users/you/Repos/api"])
+    monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: next(cwds))
+    seen = [agents_module._cwd_for(agents_module._Process(7, "ttys001", etime, _PROC_START, "opencode"))
+            for etime in ("00:01", "00:12", "00:14")]
+    assert seen == ["/Users/you", "/Users/you/Repos/api", "/Users/you/Repos/api"]
+
+
 def test_a_process_is_asked_for_its_directory_once_a_minute(monkeypatch: pytest.MonkeyPatch):
     import agents as agents_module
 

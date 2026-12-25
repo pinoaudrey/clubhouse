@@ -144,7 +144,8 @@ def _terminal_agents(processes: list[_Process]) -> list[RunningAgent]:
 
 
 # pid -> (lstart, when it was read, cwd). A terminal CLI keeps the directory it
-# started in, so one `lsof` a minute is enough for a process.
+# started in, so one `lsof` a minute is enough for a process. The first seconds
+# are not cached, because a CLI can change directory while it starts.
 _CWD_TTL_SECONDS = 60.0
 _cwd_cache: dict[int, tuple[str, float, str]] = {}
 
@@ -155,7 +156,7 @@ def _cwd_for(proc: _Process) -> str:
     if known and known[0] == proc.lstart and now - known[1] < _CWD_TTL_SECONDS:
         return known[2]
     cwd = _cwd_for_pid(proc.pid)
-    if cwd:
+    if cwd and not proc.etime.startswith("00:0"):  # under 10 seconds old
         _cwd_cache[proc.pid] = (proc.lstart, now, cwd)
     return cwd
 
