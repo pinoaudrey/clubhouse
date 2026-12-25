@@ -520,7 +520,7 @@ def write_snapshot_atomic(path: Path, snapshot: dict) -> None:
     temp file in the same directory, then os.replace onto the target. The temp
     file is always cleaned up, so a serialization error can't orphan a .tmp."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "w") as fh:
             json.dump(snapshot, fh, indent=2)
@@ -538,6 +538,25 @@ def _comparable(snapshot: dict) -> dict:
 # ---------------------------------------------------------------- daemon
 
 
+def _last_quota(path: Path) -> dict:
+    """The quota part of the snapshot the previous daemon left on disk, or {}
+    when there is none this version can use. Only the parts that say how old
+    they are: a setup or swap answer from the last run is never brought back."""
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(old, dict) or old.get("version") != SCHEMA_VERSION:
+        return {}
+    subs, value, soonest = (old.get(k) for k in ("subscriptions", "value", "soonest_reset"))
+    if not (isinstance(subs, list) and subs
+            and all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in subs)
+            and isinstance(value, (dict, type(None)))
+            and isinstance(soonest, (dict, type(None)))):
+        return {}
+    return {"subscriptions": subs, "value": value, "soonest_reset": soonest}
+
+
 class HudDaemon:
     """Holds the latest collector outputs, rebuilds the snapshot on each poll,
     and serves it. Thread-safe: pollers write components under a lock, readers
@@ -546,6 +565,7 @@ class HudDaemon:
     def __init__(self, cache_path: Path | None = None):
         self.cache_path = cache_path or _default_cache_path()
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._usages: list = []
         self._fetched_at: datetime | None = None
         self._profiles: list = []
@@ -555,7 +575,9 @@ class HudDaemon:
         self._swap: dict | None = None
         self._static: dict | None = None
         self._decisions: dict | None = None
-        self._snapshot = build_snapshot([], None, [], None, [], None)
+        self._activity_started = False
+        self._last_quota = _last_quota(self.cache_path)
+        self._snapshot = self._with_last_quota(build_snapshot([], None, [], None, [], None))
         self._last_comparable = _comparable(self._snapshot)
         self._stop = threading.Event()
         self._usage_due = threading.Event()
@@ -565,6 +587,21 @@ class HudDaemon:
         with self._lock:
             return self._snapshot
 
+    def _with_last_quota(self, snapshot: dict) -> dict:
+        """While the launch polls run, fill what has no fresh answer yet from the
+        previous daemon's quota. The app reads hud.json only while the port is
+        silent, so an empty answer here would blank a card that had numbers.
+        Each carried reading keeps its own read_at, so its age shows."""
+        if not self._last_quota:
+            return snapshot
+        live = [agent["subscription_id"] for agent in snapshot["agents"]]
+        subs = {sub["id"]: {**sub, "active_agents": live.count(sub["id"])}
+                for sub in self._last_quota["subscriptions"]}
+        subs.update((sub["id"], sub) for sub in snapshot["subscriptions"])
+        return {**snapshot, "subscriptions": list(subs.values()),
+                **{key: self._last_quota[key] for key in ("value", "soonest_reset")
+                   if snapshot[key] is None}}
+
     def _rebuild(self) -> None:
         with self._lock:
             snapshot = build_snapshot(
@@ -572,12 +609,15 @@ class HudDaemon:
                 self._value, self._profiles, self._setup, self._swap, self._static,
                 self._decisions,
             )
-            self._snapshot = snapshot
+            self._snapshot = snapshot = self._with_last_quota(snapshot)
             comparable = _comparable(snapshot)
             changed = comparable != self._last_comparable
             self._last_comparable = comparable
         if changed:
-            write_snapshot_atomic(self.cache_path, snapshot)
+            # Several polls can publish at once. Each write takes the newest
+            # snapshot, so an older one never lands last.
+            with self._write_lock:
+                write_snapshot_atomic(self.cache_path, self.snapshot())
 
     def poll_usage_once(self) -> None:
         # One discovery, shared: reading the trees twice could hand build_snapshot
@@ -643,7 +683,25 @@ class HudDaemon:
             if wake.wait(interval) and wake is not self._stop:
                 wake.clear()
 
+    def start_activity_polling(self) -> None:
+        """Start the activity loop ahead of the rest. start_polling skips it then."""
+        # Agents are matched to subscriptions through the trees, which otherwise
+        # only the usage poll reads, and it can be slow to answer.
+        try:
+            self._profiles = claude_profiles()
+        except Exception:  # the usage poll reads them again and reports it
+            pass
+        self._activity_started = True
+        thread = threading.Thread(target=self._loop, daemon=True,
+                                  args=(self.poll_activity_once, ACTIVITY_POLL_SECONDS))
+        thread.start()
+        self._threads.append(thread)
+
     def start_polling(self) -> None:
+        with self._lock:
+            # The launch polls are over. What they did not answer is gone, such
+            # as a plan that was signed out since the last run.
+            self._last_quota = {}
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
                                    (self.poll_setup_once, SETUP_POLL_SECONDS, None),
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
@@ -651,6 +709,8 @@ class HudDaemon:
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),
                                    (self.poll_activity_once, ACTIVITY_POLL_SECONDS, None)):
             thread = threading.Thread(target=self._loop, args=(fn, interval, wake), daemon=True)
+            if fn == self.poll_activity_once and self._activity_started:
+                continue
             thread.start()
             self._threads.append(thread)
 
@@ -716,10 +776,18 @@ def _ensure_loopback(host: str) -> None:
 
 
 def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
-    """Run the HUD daemon: start the pollers, prime the snapshot once, and serve
-    it on the loopback interface until interrupted."""
+    """Run the HUD daemon: serve the snapshot on the loopback interface, prime it
+    once, and keep polling until interrupted."""
     _ensure_loopback(host)
     daemon = HudDaemon()
+    # Bind first, so a second daemon stops here before it polls anything. Then
+    # answer, and show the live sessions, while the slow polls below still run.
+    server = make_server(host, port, daemon)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    daemon.start_activity_polling()
+    print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
+
     # prime once so /v1/hud has data on the first request; a failing collector must
     # (decisions is not primed here: its read can wait for a slow page, and its own
     # thread polls it at once)
@@ -733,10 +801,8 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
             print(f"agenthud serve: initial poll failed ({exc}); will retry in the loop",
                   file=sys.stderr)
     daemon.start_polling()
-    server = make_server(host, port, daemon)
-    print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
     try:
-        server.serve_forever()
+        server_thread.join()
     except KeyboardInterrupt:
         pass
     finally:
