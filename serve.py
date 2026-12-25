@@ -538,12 +538,18 @@ def _comparable(snapshot: dict) -> dict:
 # ---------------------------------------------------------------- daemon
 
 
+_MAX_LAST_SNAPSHOT_BYTES = 5_000_000  # a normal one is well under 100 KB
+
+
 def _last_quota(path: Path) -> dict:
     """The quota part of the snapshot the previous daemon left on disk, or {}
     when there is none this version can use. Only the parts that say when they
     were true: a value, setup, or swap answer from the last run is never brought
     back."""
     try:
+        # Read before the port opens, so nothing slow: no pipe, no runaway file.
+        if not path.is_file() or path.stat().st_size > _MAX_LAST_SNAPSHOT_BYTES:
+            return {}
         old = json.loads(path.read_text())
     except (OSError, ValueError, RecursionError):
         return {}
@@ -575,6 +581,7 @@ class HudDaemon:
         self._swap: dict | None = None
         self._static: dict | None = None
         self._decisions: dict | None = None
+        self._activity_lock = threading.Lock()
         self._started: set[str] = set()  # the loops that start_first_polling began
         self._last_quota = _last_quota(self.cache_path)
         self._snapshot = self._with_last_quota(build_snapshot([], None, [], None, [], None))
@@ -630,10 +637,13 @@ class HudDaemon:
         self._rebuild()
 
     def poll_activity_once(self) -> None:
-        agents = enrich(running_agents())
-        with self._lock:
-            self._agents = agents
-        self._rebuild()
+        # The launch poll and the loop can meet. One at a time, so an older list
+        # never lands last and the caches behind this see one thread.
+        with self._activity_lock:
+            agents = enrich(running_agents())
+            with self._lock:
+                self._agents = agents
+            self._rebuild()
 
     def poll_setup_once(self) -> None:
         # collect_setup returns None whenever the question could not be asked,
@@ -665,6 +675,10 @@ class HudDaemon:
         swap = collect_swap()
         with self._lock:
             previous, self._swap = self._swap, swap
+            # At launch the usage poll ended just before this one. What neither
+            # named is gone, such as a plan that was signed out since the last
+            # run, and must not stay on the card as the account that is paying.
+            self._last_quota = {}
         self._rebuild()
         if previous and swap and previous.get("active_slot") != swap.get("active_slot"):
             # Which tree belongs to which account is only re-read on the usage
@@ -681,14 +695,6 @@ class HudDaemon:
                 pass
             if wake.wait(interval) and wake is not self._stop:
                 wake.clear()
-
-    def drop_last_quota(self) -> None:
-        """The usage and swap polls have both answered. What they did not name is
-        gone, such as a plan that was signed out since the last run, and must not
-        stay on the card as the account that is paying."""
-        with self._lock:
-            self._last_quota = {}
-        self._rebuild()
 
     def start_first_polling(self) -> None:
         """Read the live sessions once, then start the loops that feed NEEDS YOU
@@ -713,6 +719,8 @@ class HudDaemon:
             self._threads.append(thread)
 
     def start_polling(self) -> None:
+        with self._lock:
+            self._last_quota = {}  # in case the launch swap poll failed
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
                                    (self.poll_setup_once, SETUP_POLL_SECONDS, None),
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
@@ -801,10 +809,11 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
 
     # prime once so /v1/hud has data on the first request; a failing collector must
     # log and let startup continue rather than kill the daemon (the loop retries).
-    # Setup comes after drop_last_quota, because it can take tens of seconds.
-    # Activity and decisions have their own loops already.
-    for prime in (daemon.poll_usage_once, daemon.poll_swap_once, daemon.drop_last_quota,
-                  daemon.poll_setup_once, daemon.poll_static_once):
+    # Decisions and setup are not primed: each can take tens of seconds, which
+    # would hold back the server, and its own thread polls it at once.
+    for prime in (daemon.poll_usage_once,
+                  daemon.poll_swap_once, daemon.poll_static_once,
+                  daemon.poll_activity_once):
         try:
             prime()
         except Exception as exc:
@@ -817,5 +826,4 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
         pass
     finally:
         daemon.stop()
-        server.shutdown()
-        server.server_close()
+        server.server_close()  # the server thread ends with the process

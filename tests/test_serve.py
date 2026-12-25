@@ -4,6 +4,7 @@ propagation, value fallback, and the HTTP endpoints."""
 from __future__ import annotations
 
 import json
+import os
 import socket
 import sys
 import threading
@@ -800,25 +801,82 @@ def test_the_last_quota_shows_until_the_quota_polls_end(launch):
     assert [s["provider"] for s in snap["subscriptions"]] == ["claude", "codex"]
 
 
-def test_an_old_account_is_gone_before_the_slow_setup_check(launch, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("slow", ["setup", "static"])
+def test_an_old_account_is_gone_before_the_slow_checks(
+        launch, monkeypatch: pytest.MonkeyPatch, slow: str):
     """The menu bar shows the first active Claude plan, so a carried one must not
     outlive the polls that say who is signed in."""
     old = {**_last_run()["subscriptions"][0], "active": True}
     launch.cache.write_text(json.dumps(_last_run(subscriptions=[old])))
-    in_setup, finish = threading.Event(), threading.Event()
+    in_check, finish = threading.Event(), threading.Event()
 
-    def slow_setup():
-        in_setup.set()
+    def slow_check():
+        in_check.set()
         assert finish.wait(10)
 
-    monkeypatch.setattr(serve_module, "collect_setup", slow_setup)
+    monkeypatch.setattr(serve_module, f"collect_{slow}", slow_check)
     launch.start()
     launch.release.set()
     try:
-        assert in_setup.wait(10)
+        assert in_check.wait(10)
         assert "claude-team" not in [s["id"] for s in launch.get()["subscriptions"]]
     finally:
         finish.set()
+
+
+def test_one_activity_poll_runs_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An older list must not land after a newer one."""
+    first_reads, second_waits, go = threading.Event(), threading.Event(), threading.Event()
+    old, new = _fake_agents()[:1], _fake_agents()
+    lists = [old, new]
+
+    def read():
+        agents = lists.pop(0)
+        if agents is old:
+            first_reads.set()
+            assert go.wait(10)
+        return agents
+
+    class Lock:
+        """The daemon's own lock, which also says when a poll has to wait."""
+        def __init__(self, lock): self.lock = lock
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                second_waits.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc): self.lock.release()
+
+    monkeypatch.setattr(serve_module, "running_agents", read)
+    monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    daemon._activity_lock = Lock(daemon._activity_lock)
+    polls = [threading.Thread(target=daemon.poll_activity_once, daemon=True) for _ in range(2)]
+    polls[0].start()
+    assert first_reads.wait(10)
+    polls[1].start()
+    assert second_waits.wait(10)
+    assert lists == [new]  # the second poll has not read anything yet
+    go.set()
+    for poll in polls:
+        poll.join(10)
+    assert len(daemon.snapshot()["agents"]) == 2
+
+
+def test_a_cache_path_that_is_no_normal_file_is_not_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "hud.json"
+    path.write_text(json.dumps(_last_run()))
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"]
+    monkeypatch.setattr(serve_module, "_MAX_LAST_SNAPSHOT_BYTES", 10)
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
+    path.unlink()
+    os.mkfifo(path)  # a read would wait forever
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
+    path.unlink()
+    path.mkdir()
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
 
 
 def test_decisions_are_read_while_the_usage_poll_is_blocked(launch, monkeypatch: pytest.MonkeyPatch):
