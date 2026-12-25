@@ -694,6 +694,14 @@ def test_a_refresh_keeps_the_mcp_sign_ins_in_the_credentials_file(
     assert saved["claudeAiOauth"]["accessToken"] == "tok-new"
 
 
+def test_a_failed_reading_never_quotes_the_token():
+    import usage as usage_module
+
+    usage = usage_module._claude_usage_from_token("sk-secret\nvalue", "Max")
+    assert "ValueError" in usage.error
+    assert "secret" not in usage.error
+
+
 def test_an_entry_too_long_to_save_is_never_refreshed(monkeypatch: pytest.MonkeyPatch):
     """`security -i` cuts a line at 4096 bytes. Spending the refresh token and
     then failing to save the new one would sign Claude Code out."""

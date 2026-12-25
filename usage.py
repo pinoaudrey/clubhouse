@@ -477,7 +477,8 @@ def _claude_usage_from_token(token: str, plan: str) -> ToolUsage:
             raise Unauthorized() from exc
         return ToolUsage(tool="claude", plan=plan, error=str(exc)[:60])
     except Exception as exc:  # network down, DNS, timeout
-        return ToolUsage(tool="claude", plan=plan, error=str(exc)[:60])
+        # The type only: the text of an error can quote the request header.
+        return ToolUsage(tool="claude", plan=plan, error=f"usage check failed ({type(exc).__name__}) · retries by itself")
     return ToolUsage(
         tool="claude",
         plan=plan,
