@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import is_dataclass, asdict, replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,15 +36,18 @@ from usage import collect_usage
 
 # Live activity is cheap (file reads + one ps); usage hits a rate-limited API and
 # barely moves between reads, so it stays slow and leans on usage.py's own cache.
-# Setup health sits between the two: it shells out to check-setup.sh, which
-# takes tens of seconds, and drift arrives at the speed of a person editing a
-# config file. Swap state polls faster than setup because a cswap
+# Setup health shells out to check-setup.sh, which starts hundreds of processes
+# and takes tens of seconds, so a clean setup is checked every 10 minutes: drift
+# arrives at the speed of a person editing a config file. While the check finds
+# something, or cannot answer, it runs every minute, so a fix shows soon.
+# Swap state polls faster than setup because a cswap
 # switch lands in running sessions within ~30 seconds, and the card claiming the
 # wrong account is active is the exact confusion the block exists to remove;
 # the call reads cswap's own cache, so the pace costs nothing upstream.
 ACTIVITY_POLL_SECONDS = 2.0
 USAGE_POLL_SECONDS = 180.0
 SETUP_POLL_SECONDS = 60.0
+SETUP_CLEAN_POLL_SECONDS = 600.0
 SWAP_POLL_SECONDS = 30.0
 # Static findings change when someone edits a document in ~/pitch, and the
 # Pitch dashboard itself rescores every 10 minutes.
@@ -606,6 +610,12 @@ class HudDaemon:
             self._setup = setup
         self._rebuild()
 
+    def _setup_interval(self) -> float:
+        with self._lock:
+            setup = self._setup
+        clean = setup is not None and setup["problems"] == 0
+        return SETUP_CLEAN_POLL_SECONDS if clean else SETUP_POLL_SECONDS
+
     def poll_static_once(self) -> None:
         # Same contract as setup: a failed ask writes null through.
         static = collect_static()
@@ -633,19 +643,20 @@ class HudDaemon:
             # for up to USAGE_POLL_SECONDS after a switch.
             self._usage_due.set()
 
-    def _loop(self, fn, interval: float, wake: threading.Event | None = None) -> None:
+    def _loop(self, fn, interval: float | Callable[[], float],
+              wake: threading.Event | None = None) -> None:
         wake = wake or self._stop
         while not self._stop.is_set():
             try:
                 fn()
             except Exception:  # a bad poll must never kill the loop
                 pass
-            if wake.wait(interval) and wake is not self._stop:
+            if wake.wait(interval() if callable(interval) else interval) and wake is not self._stop:
                 wake.clear()
 
     def start_polling(self) -> None:
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
-                                   (self.poll_setup_once, SETUP_POLL_SECONDS, None),
+                                   (self.poll_setup_once, self._setup_interval, None),
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
                                    (self.poll_static_once, STATIC_POLL_SECONDS, None),
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),

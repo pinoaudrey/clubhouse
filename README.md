@@ -213,10 +213,11 @@ all-clear.
 | the daemon dying | the app notices it has no snapshot and restarts it, backing off from 15 seconds to 5 minutes so a port held by something else cannot cause a spawn loop |
 | `check-setup.sh` being absent, old, slow or broken | the setup block is omitted and the card says **setup unknown**, never a false all-clear |
 
-Poll intervals: live agent activity every 2s, setup health every 60s, subscription
-usage every 180s. Usage is deliberately slow and always goes through `usage.py`'s
-own cache and backoff, because the endpoint is rate-limited per account and every
-running Claude Code session polls it too.
+Poll intervals: live agent activity every 2s, setup health every 10 minutes
+(every 60s while it finds a problem or cannot answer), subscription usage every
+180s. Usage is deliberately slow and always goes through `usage.py`'s own cache
+and backoff, because the endpoint is rate-limited per account and every running
+Claude Code session polls it too.
 
 ## Safety
 
