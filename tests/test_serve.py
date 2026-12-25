@@ -885,3 +885,35 @@ def test_an_unattributed_reading_is_never_marked_active(tmp_path: Path):
     and guessing would put the mark on the wrong plan."""
     snap = build_snapshot([_claude_usage()], _now(), [])
     assert snap["subscriptions"][0]["active"] is False
+
+
+def test_launch_runs_the_setup_check_once_and_does_not_wait_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("poll_usage_once", "poll_swap_once", "poll_static_once",
+                 "poll_activity_once", "poll_decisions_once"):
+        monkeypatch.setattr(HudDaemon, name, lambda self: None)
+    checks = threading.Semaphore(0)
+    finish = threading.Event()
+
+    def slow_check():
+        checks.release()
+        finish.wait(5)
+
+    monkeypatch.setattr(serve_module, "collect_setup", slow_check)
+    seen_while_serving: list[bool] = []
+
+    class _Server:
+        def serve_forever(self):
+            assert checks.acquire(timeout=5)
+            seen_while_serving.append(finish.is_set())
+            finish.set()
+
+        def shutdown(self): pass
+        def server_close(self): pass
+
+    monkeypatch.setattr(serve_module, "make_server", lambda *args: _Server())
+    serve_module.serve()
+    assert seen_while_serving == [False]  # the server was up while the check ran
+    assert not checks.acquire(timeout=0.2)  # and there was only one check
