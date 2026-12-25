@@ -22,12 +22,14 @@ import math
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import Empty, SimpleQueue
 
 from collectors import _parse_ts
 from subscriptions import ClaudeProfile, claude_profiles
@@ -653,8 +655,58 @@ def fetch_opencode_usage(db_path: Path | None = None) -> ToolUsage:
 # ---------------------------------------------------------------- combined
 
 
+MAX_READERS = 16
+
+
 def collect_usage(
-    profiles: list[ClaudeProfile] | None = None, force: bool = False
+    profiles: list[ClaudeProfile] | None = None, force: bool = False, on_reading=None
 ) -> tuple[list[ToolUsage], datetime]:
-    usages = [*fetch_claude_usages(profiles, force=force), fetch_codex_usage(), fetch_opencode_usage()]
-    return usages, datetime.now(timezone.utc)
+    """Every reading, in a stable order: the Claude trees as given, codex, opencode.
+
+    The sources are read in parallel, so a slow one delays only itself.
+    `on_reading(usage, fetched_at)` runs in the calling thread as each one
+    answers. `fetched_at` is one time for the whole call, so the pace of the
+    other cards does not move with each answer.
+
+    Trees of one organization can share a refresh token, which works only once,
+    so one reader takes them in sequence. So do trees that name no organization."""
+    profiles = claude_profiles() if profiles is None else profiles
+    fetched_at = datetime.now(timezone.utc)
+    by_org: dict[str | None, list] = {}
+    for i, profile in enumerate(profiles):
+        by_org.setdefault(profile.org.uuid if profile.org else None, []).append(
+            (i, lambda p=profile: fetch_claude_usages([p], force=force)[0]))
+    local = [(len(profiles), fetch_codex_usage), (len(profiles) + 1, fetch_opencode_usage)]
+    todo: SimpleQueue = SimpleQueue()
+    done: SimpleQueue = SimpleQueue()
+    for group in (local, *by_org.values()):
+        todo.put(group)
+
+    def reader() -> None:
+        while True:
+            try:
+                group = todo.get_nowait()
+            except Empty:
+                return
+            for i, fetch in group:
+                try:
+                    done.put((i, fetch(), None))
+                except Exception as exc:
+                    done.put((i, None, exc))
+
+    # Plain daemon threads: an executor would hold up exit until a dead host times out.
+    for _ in range(min(len(by_org) + 1, MAX_READERS)):
+        threading.Thread(target=reader, daemon=True).start()
+    usages: list = [None] * (len(profiles) + 2)
+    failure = None
+    for _ in usages:
+        i, usages[i], exc = done.get()
+        if on_reading and exc is None:
+            try:
+                on_reading(usages[i], fetched_at)
+            except Exception as err:  # a full disk, say
+                exc = err
+        failure = failure or exc
+    if failure:  # raised last, so one failure does not hide the other sources
+        raise failure
+    return usages, fetched_at

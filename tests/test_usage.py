@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import urllib.error
 import time
 from pathlib import Path
@@ -695,6 +696,58 @@ def test_codex_usage_uses_the_newest_rate_limit_event_not_the_newest_file(tmp_pa
     assert usage.windows and usage.windows[0].pct == 38.0
     assert usage.read_at is not None
     assert usage.read_at.isoformat() == "2026-08-04T20:47:37.575000+00:00"
+
+
+def test_collect_usage_reads_orgs_in_parallel_and_one_org_in_sequence(monkeypatch: pytest.MonkeyPatch):
+    """Trees of one organization can share a refresh token that works only once."""
+    import usage as usage_module
+    from subscriptions import ClaudeOrg
+    from usage import ClaudeProfile, ToolUsage
+
+    def tree(name: str, org: str | None):
+        return ClaudeProfile(label=name, config_dir=Path("/x") / name, org=org and ClaudeOrg(uuid=org))
+
+    profiles = [tree("a1", "A"), tree("b", "B"), tree("a2", "A"), tree("n1", None), tree("n2", None)]
+    together = threading.Barrier(3)  # passes only when A, B, and the unnamed trees overlap
+    active: list[str | None] = []
+    overlaps = []
+
+    def fetch(profile, force=False):
+        org = profile.org.uuid if profile.org else None
+        if org in active:
+            overlaps.append(profile.label)
+        active.append(org)
+        if profile.label in ("a1", "b", "n1"):
+            together.wait(10)
+        active.remove(org)
+        return ToolUsage(tool="claude", plan=profile.label)
+
+    monkeypatch.setattr(usage_module, "fetch_claude_usage_for", fetch)
+    monkeypatch.setattr(usage_module, "fetch_codex_usage", lambda: ToolUsage(tool="codex"))
+    monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: ToolUsage(tool="opencode"))
+    seen = []
+    usages, fetched_at = usage_module.collect_usage(profiles, on_reading=lambda u, at: seen.append((u, at)))
+
+    assert not overlaps
+    assert [u.plan for u in usages[:5]] == ["a1", "b", "a2", "n1", "n2"]
+    assert [u.tool for u in usages[5:]] == ["codex", "opencode"]
+    assert len(seen) == len(usages)
+    assert {at for _, at in seen} == {fetched_at}
+
+
+def test_collect_usage_reports_the_other_sources_before_it_raises(monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+    from usage import ToolUsage
+
+    def broken():
+        raise ValueError("bad rollout")
+
+    monkeypatch.setattr(usage_module, "fetch_codex_usage", broken)
+    monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: ToolUsage(tool="opencode"))
+    seen = []
+    with pytest.raises(ValueError, match="bad rollout"):
+        usage_module.collect_usage([], on_reading=lambda u, at: seen.append(u.tool))
+    assert seen == ["opencode"]
 
 
 def test_codex_usage_prefers_the_account_limit_over_a_newer_model_limit(tmp_path: Path):
