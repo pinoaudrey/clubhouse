@@ -103,10 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let spawned = DaemonLauncher.ensureRunning()
         if spawned != nil { daemonProcess = spawned }
-        // `ensureRunning` returns nil both when a daemon was already answering
-        // and when it could not find one to start, so reachability is what says
-        // whether this worked.
-        supervision.recordAttempt(succeeded: spawned != nil || DaemonLauncher.isReachable(), now: now)
+        supervision.recordLaunch(spawned: spawned != nil, isAnswering: DaemonLauncher.isReachable(), now: now)
     }
 
     /// Rasterize the glance to a plain (non-template) NSImage.
