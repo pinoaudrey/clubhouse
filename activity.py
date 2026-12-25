@@ -134,7 +134,7 @@ def _transcript_titles(path: Path) -> tuple[str, str]:
         if cached and cached[0] == stamp:
             return cached[3], cached[4]
         with open(key, "rb") as fh:
-            if cached and cached[0][0] == st.st_ino and cached[0][1] <= st.st_size:
+            if cached and cached[0][0] == st.st_ino and cached[0][1] < st.st_size:
                 _, offset, check, *titles = cached
                 fh.seek(offset - len(check))
                 if check and fh.read(len(check)) == check:

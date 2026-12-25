@@ -178,6 +178,10 @@ def test_claude_title_starts_over_when_the_transcript_is_not_the_same(tmp_path: 
     # shorter
     assert seen_after(lambda: path.write_text(prompt)) == ("", "do it")
 
+    # edited in place, with the size and the last bytes as they were
+    assert seen_after(lambda: (path.write_text(old.replace("Old", "New")),
+                               os.utime(path, (1, 1)))) == ("New title", "")
+
     # another file moved into place, longer and with the same bytes at the offset
     other = tmp_path / "new.jsonl"
     other.write_text(" " * (len(_title_line("Old title")) - 1) + "\n"
