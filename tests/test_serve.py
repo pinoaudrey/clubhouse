@@ -809,6 +809,28 @@ def test_a_cswap_switch_wakes_the_usage_poll(tmp_path: Path, monkeypatch: pytest
     assert daemon._usage_due.is_set()
 
 
+@pytest.mark.parametrize("setup, interval", [
+    ({"problems": 0, "sections": []}, serve_module.SETUP_CLEAN_POLL_SECONDS),
+    ({"problems": 2, "sections": []}, serve_module.SETUP_POLL_SECONDS),
+    (None, serve_module.SETUP_POLL_SECONDS),  # unknown is not clean
+])
+def test_only_a_clean_setup_waits_the_long_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup: dict | None, interval: float
+):
+    monkeypatch.setattr(serve_module, "collect_setup", lambda: setup)
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    waits: list[float] = []
+
+    class _Wake:
+        def wait(self, seconds: float) -> bool:
+            waits.append(seconds)
+            daemon.stop()
+            return False
+
+    daemon._loop(daemon.poll_setup_once, daemon._setup_interval, _Wake())
+    assert waits == [interval]
+
+
 def test_a_woken_usage_loop_polls_before_its_interval(tmp_path: Path):
     daemon = HudDaemon(cache_path=tmp_path / "hud.json")
     polled = threading.Semaphore(0)

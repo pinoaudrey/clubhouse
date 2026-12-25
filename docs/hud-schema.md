@@ -40,9 +40,11 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 - Live activity (running agents and their state) polls every 2 seconds, since it
   is cheap on-disk reads plus two `ps` calls. A session's title comes from a
   bounded tail of its transcript, reread only when the file changes.
-- Setup health polls every 60 seconds. It shells out to `~/.agents/bin/check-setup.sh`,
-  which is well under a second but not free, and drift arrives at the speed of a
-  person editing a config file.
+- Setup health polls every 10 minutes while the setup is clean, and every 60
+  seconds while the check finds a problem or cannot answer. It shells out to
+  `~/.agents/bin/check-setup.sh`, which starts hundreds of processes, and drift
+  arrives at the speed of a person editing a config file. The shorter interval
+  makes a fix show soon.
 - Swap state polls every 30 seconds. `cswap list --json` answers from claude-swap's
   own usage cache (its auto-rotator is the poller), so this adds nothing to the
   rate-limited usage endpoint; the faster pace exists because a switch lands in
