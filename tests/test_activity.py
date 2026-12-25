@@ -190,10 +190,10 @@ def test_codex_activity_finds_a_resumed_old_rollout(codex_poll):
     assert codex_poll(4, pids=(1, 2)) == 500  # a codex process started
 
     _rollout(codex_poll.root, "2026/07/01", "001", 600, 3000)
-    assert codex_poll(33, pids=(1, 2)) == 500
-    assert codex_poll(34, pids=(1, 2)) == 600  # 30s after the last sweep
+    assert codex_poll(13, pids=(1, 2)) == 500
+    assert codex_poll(14, pids=(1, 2)) == 600  # 10s after the last sweep
     _rollout(codex_poll.root, "2026/07/01", "001", 601, 3001)
-    assert codex_poll(36, pids=(1, 2)) == 601  # followed at once from then on
+    assert codex_poll(16, pids=(1, 2)) == 601  # followed at once from then on
 
 
 def test_enrich_sweeps_when_the_codex_pids_change(codex_poll):

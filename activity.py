@@ -202,7 +202,7 @@ def codex_status_for_file(path: str | Path) -> LiveStatus:
 
 # Rollouts are never cleaned up, so a long-time user has thousands. The full tree
 # is swept this often; polls in between look only where the newest is likely.
-_CODEX_SWEEP_SECONDS = 30.0
+_CODEX_SWEEP_SECONDS = 10.0
 _CODEX_HOT_FILES = 32
 _CODEX_HOT_DAYS = 2
 
@@ -250,7 +250,8 @@ def codex_activity(root: str | Path | None = None, pids=()) -> LiveStatus | None
     """LiveStatus for the newest codex rollout (tokens + last action), or None.
 
     An old rollout that is written to again can go unnoticed for up to
-    `_CODEX_SWEEP_SECONDS`, unless `pids` (the running codex processes) changes."""
+    `_CODEX_SWEEP_SECONDS`, unless `pids` (the running codex processes) changes
+    after the write."""
     global _codex_scan
     base = str(root or Path.home() / ".codex" / "sessions")
     pids = frozenset(pids)
