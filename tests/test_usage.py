@@ -262,7 +262,8 @@ def test_claude_usage_serves_cache_within_ttl(usage_probe):
 
     # ...but an expired entry refetches on its own
     entry = usage_module._claude_cache[str(profile.config_dir)]
-    entry.fetched_at -= usage_module.USAGE_CACHE_TTL_SECONDS + 1
+    entry.fetched_at -= 180
+    entry.held_until -= 180
     usage_module.fetch_claude_usage_for(profile)
     assert probe.calls == 3
 
@@ -855,13 +856,14 @@ def test_only_a_lost_connection_to_the_usage_endpoint_asks_for_an_early_retry(se
     usage_module._claude_cache.clear()
     servers.usage, servers.token = 401, OFFLINE
     refused = usage_module.fetch_claude_usage_for(profile)
-    assert refused.error == usage_module.NO_NETWORK and not refused.network_failed
+    assert refused.error == "login refused, could not renew it · retry 15m" and not refused.network_failed
     assert usage_module._cache_entry(profile).cooldown_until > time.monotonic() + 800
 
 
 def test_an_early_retry_asks_only_the_accounts_that_lost_the_network(servers):
     """The retry polls every account, so the others must not reach the endpoint:
-    a good reading comes from the cache, and a server error is held."""
+    a good reading and a server error are both held, also once the retries have
+    outlasted the cache."""
     import usage as usage_module
 
     healthy = servers.sign_in(".claude-healthy", expires_in=3600)
@@ -873,6 +875,9 @@ def test_an_early_retry_asks_only_the_accounts_that_lost_the_network(servers):
     servers.usage = OFFLINE
     usage_module.fetch_claude_usage_for(lost)
     servers.calls.clear()
+    entry = usage_module._cache_entry(healthy)
+    entry.fetched_at -= 150  # as if 150 s had passed
+    entry.held_until -= 150
 
     again = usage_module.fetch_claude_usages([healthy, broken, lost])
     assert servers.calls == ["usage"]

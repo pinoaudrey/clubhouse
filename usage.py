@@ -58,9 +58,9 @@ RATE_LIMIT_BACKOFF_MAX = 900.0  # doubles per repeat 429, capped at 15 minutes
 # A credential that needs a human can't heal on the next poll, and re-firing a
 # dead token every few minutes is exactly what earns the account a 429. Sit out.
 AUTH_FAILURE_COOLDOWN_SECONDS = 900.0
-# An account that did reach a server waits for the next normal poll after an
-# error, a rate limit, or a token refresh. Without this, an early retry for an
-# account that lost the network would ask again for this one too. Just under the
+# An account that did reach a server waits for the next normal poll. Without
+# this, early retries for an account that lost the network would ask again for
+# this one too, once its reading is older than the cache allows. Just under the
 # daemon's 180 second poll interval.
 ANSWERED_HOLD_SECONDS = 170.0
 
@@ -399,6 +399,7 @@ NO_NETWORK = "no network · retries by itself"
 NO_ANSWER = "no answer from the server · retries by itself"
 SIGN_IN_NO_ANSWER = "no answer from the sign-in service · retry {wait}"
 SIGN_IN_SERVICE_ERROR = "sign-in service error · retry {wait}"
+RENEWAL_NOT_SENT = "login refused, could not renew it · retry {wait}"
 # No answer, or one cut off on the way: DNS, refused, reset, TLS, timeout.
 # HTTPError is an OSError too, so catch it first.
 _NETWORK_ERRORS = (OSError, http.client.HTTPException)
@@ -567,7 +568,7 @@ def _read_claude_usage(profile: ClaudeProfile) -> tuple[ToolUsage, bool]:
         except TransientFailure as exc:
             # The next try sends the same refused token to the usage endpoint
             # first, and repeating that is what earns a 429.
-            raise AuthExpired(str(exc)) from exc
+            raise AuthExpired(RENEWAL_NOT_SENT) from exc
         try:
             return _claude_usage_from_token(creds.token, creds.plan), True
         except Unauthorized as exc:
@@ -617,7 +618,7 @@ def fetch_claude_usage_for(profile: ClaudeProfile, force: bool = False) -> ToolU
         served = replace(_serve_cached(entry, usage.error, plan=usage.plan), network_failed=early)
     else:
         served = usage
-    if renewed or (usage.error and not early):
+    if not early:
         entry.held, entry.held_until = _copy(served), now + ANSWERED_HOLD_SECONDS
     if usage.error:
         return served
