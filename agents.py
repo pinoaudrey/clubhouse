@@ -20,7 +20,7 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,20 +63,30 @@ class RunningAgent:
     state_since: datetime | None = None  # when `state` last changed (None if unknown)
 
 
-def _elapsed(etime: str) -> str:
-    """ps etime is [[dd-]hh:]mm:ss; compress to '2d 4h' / '4h 12m' / '12m'."""
+def _etime_seconds(etime: str) -> int:
+    """ps etime is [[dd-]hh:]mm:ss."""
     days = 0
     if "-" in etime:
         day_part, etime = etime.split("-", 1)
         days = int(day_part)
     parts = [int(p) for p in etime.split(":")]
-    if len(parts) == 3:
-        hours, minutes = parts[0], parts[1]
-    elif len(parts) == 2:
-        hours, minutes = 0, parts[0]
-    else:
-        hours, minutes = 0, 0
-    total_min = days * 24 * 60 + hours * 60 + minutes
+    hours, minutes, seconds = ([0, 0, 0] + parts)[-3:]
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def _etime_later(etime: str, seconds: float) -> str:
+    """What ps would print for the same process `seconds` later."""
+    minutes, sec = divmod(_etime_seconds(etime) + int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days:02d}-{hours:02d}:{minutes:02d}:{sec:02d}"
+    return f"{hours:02d}:{minutes:02d}:{sec:02d}" if hours else f"{minutes:02d}:{sec:02d}"
+
+
+def _elapsed(etime: str) -> str:
+    """ps etime, compressed to '2d 4h' / '4h 12m' / '12m'."""
+    total_min = _etime_seconds(etime) // 60
     if total_min >= 24 * 60:
         return f"{total_min // (24 * 60)}d {(total_min % (24 * 60)) // 60}h"
     if total_min >= 60:
@@ -122,24 +132,27 @@ def _parse_ps(output: str) -> list[_Process]:
     return processes
 
 
+def _terminal_tool(proc: _Process) -> str | None:
+    """Which terminal CLI this process is, if it is one."""
+    if proc.tty == "??" or _EXCLUDE.search(proc.command):
+        return None
+    return next((tool for tool, pattern in _TOOL_PATTERNS.items() if pattern.search(proc.command)), None)
+
+
 def _terminal_agents(processes: list[_Process]) -> list[RunningAgent]:
     agents = []
     codex_ttys: set[str] = set()
     for proc in processes:
-        if proc.tty == "??" or _EXCLUDE.search(proc.command):
+        tool = _terminal_tool(proc)
+        # The Codex CLI is a Node wrapper around a native binary. Both
+        # processes share the terminal, but represent one interactive
+        # session. `ps ax` is PID ordered, so the wrapper arrives first.
+        if tool is None or (tool == "codex" and proc.tty in codex_ttys):
             continue
-        for tool, pattern in _TOOL_PATTERNS.items():
-            if pattern.search(proc.command):
-                # The Codex CLI is a Node wrapper around a native binary. Both
-                # processes share the terminal, but represent one interactive
-                # session. `ps ax` is PID ordered, so the wrapper arrives first.
-                if tool == "codex" and proc.tty in codex_ttys:
-                    break
-                agents.append(RunningAgent(tool=tool, pid=proc.pid, tty=proc.tty,
-                                           elapsed=_elapsed(proc.etime), cwd=_cwd_for(proc)))
-                if tool == "codex":
-                    codex_ttys.add(proc.tty)
-                break
+        agents.append(RunningAgent(tool=tool, pid=proc.pid, tty=proc.tty,
+                                   elapsed=_elapsed(proc.etime), cwd=_cwd_for(proc)))
+        if tool == "codex":
+            codex_ttys.add(proc.tty)
     return agents
 
 
@@ -260,12 +273,59 @@ def _claude_sessions(records: _Records, processes: list[_Process]) -> list[Runni
     return agents
 
 
+# Between two reads of the process table the activity poll asks only whether the
+# processes it knows still run, which needs no `ps`. A terminal CLI announces
+# itself nowhere, so a new one waits for the next read: this is the longest wait.
+_PROCESS_READ_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class _ProcessTable:
+    read_at: float  # time.monotonic()
+    claimed: frozenset  # the processes the session records named at that read
+    processes: list[_Process]  # only those a record names, and the terminal CLIs
+
+
+_process_table: _ProcessTable | None = None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:  # it runs, as another user
+        pass
+    return True
+
+
+def _agent_processes(records: _Records) -> list[_Process]:
+    """The processes that can be a session, from the last `ps` while it still
+    holds. It is read again at once when a record names a process it did not
+    name before, or when a known process ends. A status change is neither."""
+    global _process_table
+    now = time.monotonic()
+    # As text, because a record can hold any JSON.
+    claimed = frozenset((pid, str(record.get("procStart")), str(record.get("startedAt")))
+                        for pid, (record, _) in records.items())
+    table = _process_table
+    if (table and now - table.read_at < _PROCESS_READ_SECONDS and claimed <= table.claimed
+            and all(_alive(proc.pid) for proc in table.processes)):
+        return [replace(proc, etime=_etime_later(proc.etime, now - table.read_at))
+                for proc in table.processes]
+    everything = _processes()
+    processes = [proc for proc in everything if proc.pid in records or _terminal_tool(proc)]
+    # An empty answer is a failed `ps`, so the next poll asks again.
+    _process_table = _ProcessTable(now, claimed, processes) if everything else None
+    return processes
+
+
 def running_agents(trees: list[str | Path] | None = None) -> list[RunningAgent]:
     """Claude sessions from their per-pid records in every config tree, plus
-    the other CLIs, both checked against one read of the process table. This runs
+    the other CLIs, both checked against one view of the process table. This runs
     every two seconds, so each process it starts counts."""
     records = _claude_records(config_trees() if trees is None else trees)
-    processes = _processes()
+    processes = _agent_processes(records)
     agents = [*_claude_sessions(records, processes), *_terminal_agents(processes)]
     alive = {proc.pid for proc in processes}
     for pid in [p for p in _cwd_cache if p not in alive]:

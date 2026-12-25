@@ -256,3 +256,195 @@ def test_a_failed_directory_read_is_tried_again(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: answers.pop(0))
     _fake_ps(monkeypatch, {60200: ("ttys007", "03:45", _PROC_START)}, command="codex")
     assert [agents_module.running_agents([])[0].cwd for _ in range(2)] == ["", "/Users/you/api"]
+
+
+# ---------------------------------------------------------------- when ps is read
+
+_POLL = 2.0  # serve.ACTIVITY_POLL_SECONDS
+
+
+class _Machine:
+    """A process table, a clock, and the count of `ps` reads."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.reads = 0
+        self.broken = False
+        self.rows: dict[int, tuple[str, float, str, str]] = {}
+
+    def start(self, pid, command="claude", tty="ttys001", lstart=_PROC_START, age=600):
+        self.rows[pid] = (tty, self.now - age, lstart, command)
+
+    def ps(self, cmd, **kwargs):
+        from agents import _etime_later
+
+        assert cmd[0] == "ps"
+        self.reads += 1
+        if self.broken:
+            raise OSError("too many open files")
+        return _Result("".join(
+            f"{pid} {tty} {_etime_later('00:00', self.now - began)} {lstart} {command}\n"
+            for pid, (tty, began, lstart, command) in sorted(self.rows.items())
+        ) + f"1 ?? 99-00:00:00 {_PROC_START} /sbin/launchd\n")
+
+    def poll(self, *trees, after=_POLL):
+        from agents import running_agents
+
+        self.now += after
+        return running_agents(list(trees))
+
+
+@pytest.fixture
+def machine(monkeypatch: pytest.MonkeyPatch) -> _Machine:
+    import agents as agents_module
+
+    m = _Machine()
+    monkeypatch.setattr(agents_module.subprocess, "run", m.ps)
+    monkeypatch.setattr(agents_module.time, "monotonic", lambda: m.now)
+    monkeypatch.setattr(agents_module, "_alive", lambda pid: pid in m.rows)
+    return m
+
+
+def _pids(agents) -> list[int]:
+    return [a.pid for a in agents]
+
+
+def _gap() -> float:
+    from agents import _PROCESS_READ_SECONDS
+
+    return _PROCESS_READ_SECONDS
+
+
+def test_quiet_polls_share_one_ps(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    for _ in range(int(_gap() / _POLL)):
+        # the status moves all the time and says nothing about the process
+        _write_records(tmp_path, _record(100, status="busy", statusUpdatedAt=int(machine.now)))
+        [agent] = machine.poll(tmp_path)
+        assert agent.state == "working"
+    assert machine.reads == 1
+    machine.poll(tmp_path)
+    assert machine.reads == 2
+
+
+def test_no_sessions_still_share_one_ps(machine: _Machine):
+    for _ in range(int(_gap() / _POLL)):
+        assert machine.poll() == []
+    assert machine.reads == 1
+
+
+def test_a_new_record_shows_on_the_next_poll(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    machine.poll(tmp_path)
+    machine.start(200, age=0)
+    _write_records(tmp_path, _record(200))
+    assert _pids(machine.poll(tmp_path)) == [100, 200]
+
+
+def test_a_record_that_now_names_another_process_is_checked_at_once(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    machine.poll(tmp_path)
+    later = "Fri Oct  2 18:00:00 2026"
+    machine.start(100, lstart=later, age=0)
+    _write_records(tmp_path, _record(100, procStart=later, sessionId="sess-new"))
+    [agent] = machine.poll(tmp_path)
+    assert (agent.session_id, agent.elapsed) == ("sess-new", "1m")
+
+
+def test_a_session_whose_record_is_gone_leaves_on_the_next_poll(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100), _record(200))
+    machine.start(100)
+    machine.start(200)
+    machine.poll(tmp_path)
+    (tmp_path / "sessions" / "100.json").unlink()
+    assert _pids(machine.poll(tmp_path)) == [200]
+    assert machine.reads == 1
+
+
+@pytest.mark.parametrize("command", ["claude", "codex", "opencode"])
+def test_a_process_that_ends_leaves_on_the_next_poll(tmp_path: Path, machine: _Machine, command: str):
+    if command == "claude":
+        _write_records(tmp_path, _record(100))
+    machine.start(100, command)
+    assert _pids(machine.poll(tmp_path)) == [100]
+    del machine.rows[100]  # a crash: the record, if there is one, stays behind
+    assert machine.poll(tmp_path) == []
+
+
+def test_a_record_left_behind_does_not_cause_a_ps_on_each_poll(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(200, "codex")
+    assert [_pids(machine.poll(tmp_path)) for _ in range(3)] == [[200]] * 3
+    assert machine.reads == 1
+
+
+def test_a_reused_pid_shows_the_old_session_no_longer_than_the_gap(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    machine.poll(tmp_path)
+    machine.start(100, "vim", lstart="Fri Oct  2 18:00:00 2026", age=0)
+    assert machine.poll(tmp_path, after=_gap()) == []
+
+
+@pytest.mark.parametrize("command", ["codex", "opencode", "gemini"])
+def test_a_new_terminal_cli_shows_at_the_gap(tmp_path: Path, machine: _Machine, command: str):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    machine.poll(tmp_path)
+    machine.start(200, command, tty="ttys002", age=0)
+    assert _pids(machine.poll(tmp_path, after=_gap() - 0.5)) == [100]
+    assert sorted(_pids(machine.poll(tmp_path, after=0.5))) == [100, 200]
+
+
+def test_a_failed_ps_is_asked_again_on_the_next_poll(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100)
+    machine.poll(tmp_path)
+    machine.broken = True
+    assert machine.poll(tmp_path, after=_gap()) == []
+    machine.broken = False
+    assert _pids(machine.poll(tmp_path)) == [100]
+
+
+def test_the_uptime_moves_on_between_reads(tmp_path: Path, machine: _Machine):
+    _write_records(tmp_path, _record(100))
+    machine.start(100, age=59 * 60 + 53)
+    assert [a.elapsed for _ in range(4) for a in machine.poll(tmp_path)] == ["59m", "59m", "59m", "1h 0m"]
+    assert machine.reads == 1
+
+
+def test_another_home_is_read_at_once(tmp_path: Path, machine: _Machine, monkeypatch: pytest.MonkeyPatch):
+    from agents import running_agents
+
+    for home, pid in (("one", 100), ("two", 200)):
+        _write_records(tmp_path / home / ".claude", _record(pid))
+        machine.start(pid)
+    seen = []
+    for home in ("one", "two"):
+        monkeypatch.setenv("HOME", str(tmp_path / home))
+        seen.append(_pids(running_agents()))
+    assert seen == [[100], [200]]
+
+
+def test_etime_later_reads_like_ps():
+    from agents import _etime_later
+
+    assert _etime_later("00:01", 0.9) == "00:01"
+    assert _etime_later("59:58", 4) == "01:00:02"
+    assert _etime_later("23:59:58", 4) == "01-00:00:02"
+    assert _etime_later("07-09:23:04", 60) == "07-09:24:04"
+
+
+def test_alive_asks_about_real_processes(monkeypatch: pytest.MonkeyPatch):
+    import os
+    import subprocess
+
+    monkeypatch.undo()
+    from agents import _alive
+
+    child = subprocess.Popen([sys.executable, "-c", ""])
+    child.wait()
+    assert _alive(os.getpid()) and not _alive(child.pid)

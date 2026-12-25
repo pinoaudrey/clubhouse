@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from helpers import _write_jsonl
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +40,16 @@ def _no_proxies(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+
+@pytest.fixture(autouse=True)
+def _no_known_processes(monkeypatch: pytest.MonkeyPatch):
+    """Every test starts without a process table, and the pids it makes up are
+    not looked for on this machine: they count as ended, so each poll reads."""
+    import agents
+
+    monkeypatch.setattr(agents, "_process_table", None)
+    monkeypatch.setattr(agents, "_alive", lambda pid: False)
 
 
 # ---------------------------------------------------------------- fixtures
