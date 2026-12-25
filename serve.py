@@ -20,7 +20,6 @@ import os
 import re
 import sys
 import threading
-import traceback
 from dataclasses import is_dataclass, asdict, replace
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -592,10 +591,13 @@ class HudDaemon:
         try:
             fn()
         except Exception as exc:
-            here = Path(__file__).parent
-            frame = [f for f in traceback.extract_tb(exc.__traceback__)
-                     if Path(f.filename).parent == here][-1]
-            error = (fn.__name__, type(exc).__name__, f"{Path(frame.filename).name}:{frame.lineno}")
+            where, tb = "", exc.__traceback__
+            while tb:  # ends on the deepest line in this repo, not in a library
+                source = Path(tb.tb_frame.f_code.co_filename)
+                if source.parent == Path(__file__).parent:
+                    where = f"{source.name}:{tb.tb_lineno}"
+                tb = tb.tb_next
+            error = (fn.__name__, type(exc).__name__, where)
             if error not in self._logged_errors:
                 self._logged_errors.add(error)
                 print("agenthud serve: {} failed: {} at {}; will retry".format(*error),
