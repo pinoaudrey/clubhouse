@@ -4,11 +4,11 @@ profiles, the read cache, rate-limit backoff, and OAuth token refresh."""
 from __future__ import annotations
 
 import json
-import shlex
 import sys
 import urllib.error
 import time
 from pathlib import Path
+from shlex import split as shell_split
 
 import pytest
 
@@ -649,7 +649,7 @@ class FakeKeychain:
         if argv[1] == "find-generic-password":
             result.stdout = json.dumps(self.store)
         else:
-            self.store = json.loads(shlex.split(kw["input"])[-1])
+            self.store = json.loads(shell_split(kw["input"])[-1])
             self.writes.append(self.store)
         return result
 
