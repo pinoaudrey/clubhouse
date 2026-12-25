@@ -1,0 +1,43 @@
+name: compute measure (temporary)
+on:
+  push:
+    branches: [claude/compute-measure-tmp]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { path: base, persist-credentials: false }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { path: hud, ref: claude/compute-hud-skip-unchanged, persist-credentials: false }
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { path: ps, ref: claude/compute-one-ps-per-poll, persist-credentials: false }
+      - name: ps and lsof cost
+        run: |
+          mkdir -p tree/sessions bin
+          printf '#!/bin/bash\nsleep 900\n' > bin/codex; chmod +x bin/codex
+          (script -q /dev/null "$PWD/bin/codex" >/dev/null 2>&1 &) ; sleep 2
+          sleep 900 & p=$!; sleep 1
+          ls=$(TZ=UTC LC_ALL=C ps -o lstart= -p $p | xargs)
+          printf '{"pid":%s,"sessionId":"s","cwd":"/tmp/x","procStart":"%s","entrypoint":"cli","status":"busy"}' "$p" "$ls" > tree/sessions/$p.json
+          ps ax | wc -l
+          for i in 1 2 3; do python3 base/tmpbench/ps.py base tree before; python3 base/tmpbench/ps.py ps tree after; done
+      - name: swift test (head)
+        run: cd hud/hud && swift test 2>&1 | tail -30; exit ${PIPESTATUS[0]}
+      - name: build both apps
+        run: |
+          (cd base/hud && swift build -c release --product agenthud-hud > ../../b1.txt 2>&1; echo "base rc=$?")
+          (cd hud/hud && swift build -c release --product agenthud-hud > ../../b2.txt 2>&1; echo "head rc=$?")
+          tail -3 b1.txt b2.txt
+      - name: app cpu over 120 s, same stub daemon
+        run: |
+          python3 base/tmpbench/stub.py base/hud/Tests/HUDCoreTests/Fixtures/snapshot.json & sleep 1
+          curl -s localhost:8737/v1/health | head -c 100; echo
+          base/hud/.build/release/agenthud-hud & a=$!
+          hud/hud/.build/release/agenthud-hud & b=$!
+          sleep 20; ps -o pid=,time=,rss= -p $a,$b
+          sleep 120; ps -o pid=,time=,rss= -p $a,$b; echo "before=$a after=$b"
+          kill $a $b
