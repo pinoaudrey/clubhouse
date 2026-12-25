@@ -266,7 +266,8 @@ def _known_rows(known: _ParsedFile | None) -> dict[tuple[str, str], _Buckets]:
 
 # The logs are append-only, so a file that grew is read from where the last scan
 # stopped. A parsed file keeps that point under "resume": the offset, and a hash
-# of the bytes just before it, which proves that the file was not rewritten.
+# of the bytes just before it, which catches a file that was rewritten. An edit of
+# an earlier line in a file that also grew is not caught.
 _RESUME_CHECK_BYTES = 256
 
 
@@ -286,9 +287,9 @@ def _resume_point(fh, last_line: bytes) -> dict | None:
     return {"offset": offset, "check": _bytes_before(fh, offset)}
 
 
-def _only_grew(path: Path, parsed: _ParsedFile) -> bool:
-    resume = parsed.get("resume")
-    if not resume:
+def _only_grew(path: Path, size: int, entry: dict) -> bool:
+    resume = entry["parsed"].get("resume")
+    if not resume or size <= entry["size"]:
         return False
     try:
         with path.open("rb") as fh:
@@ -478,7 +479,7 @@ def _parse_with_cache(files: list[Path], parse_fn, cache: dict) -> list[_ParsedF
         if entry and entry.get("mtime") == stat.st_mtime and entry.get("size") == stat.st_size:
             results.append(entry["parsed"])
             continue
-        known = entry["parsed"] if entry and _only_grew(path, entry["parsed"]) else None
+        known = entry["parsed"] if entry and _only_grew(path, stat.st_size, entry) else None
         parsed = parse_fn(path, known)
         cache[key] = {"mtime": stat.st_mtime, "size": stat.st_size, "parsed": parsed}
         results.append(parsed)

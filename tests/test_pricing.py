@@ -293,6 +293,17 @@ def test_a_rewritten_log_is_read_from_the_start(tmp_path: Path, lines: int):
     assert parsed["rows"][0][2] == 3 * lines
 
 
+def test_an_edit_that_keeps_the_size_is_read_from_the_start(tmp_path: Path):
+    log = tmp_path / "log.jsonl"
+    log.write_text(_jsonl(_claude_line(100), *[_claude_line(1)] * 9))
+    cache: dict = {}
+    pricing._parse_with_cache([log], pricing._parse_claude_file, cache)
+    log.write_text(_jsonl(_claude_line(900), *[_claude_line(1)] * 9))
+    os.utime(log, (1, 1))  # the mtime differs, whatever the clock's resolution
+    [parsed] = pricing._parse_with_cache([log], pricing._parse_claude_file, cache)
+    assert parsed["rows"][0][2] == 909
+
+
 def test_today_and_month_boundary_attribution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A turn on the last day of the previous month is neither today nor this month."""
     monkeypatch.setattr(pricing, "load_price_table", lambda **kw: _TEST_TABLE)
