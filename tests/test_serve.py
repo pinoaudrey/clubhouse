@@ -825,6 +825,121 @@ def test_a_woken_usage_loop_polls_before_its_interval(tmp_path: Path):
     assert not thread.is_alive()
 
 
+class _FakeTimer:
+    """Records the delay; `fire` stands in for the wait."""
+
+    def __init__(self, delay, fn):
+        self.delay, self.fn, self.alive = delay, fn, False
+
+    def start(self):
+        self.alive = True
+
+    def cancel(self):
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+    def fire(self):
+        self.alive = False
+        self.fn()
+
+
+@pytest.fixture
+def retrying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A daemon with fake timers. `poll(usage)` polls once and returns the retry
+    timer that is now waiting, or None."""
+    readings, timers = [], []
+
+    def timer(delay, fn):
+        timers.append(_FakeTimer(delay, fn))
+        return timers[-1]
+
+    monkeypatch.setattr(serve_module.threading, "Timer", timer)
+    monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
+    monkeypatch.setattr(serve_module, "_collect_value", lambda: None)
+    monkeypatch.setattr(serve_module, "collect_usage", lambda profiles=None, **kw: (readings.pop(), _now()))
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+
+    def poll(*usages):
+        readings.append(list(usages))
+        daemon.poll_usage_once()
+        waiting = [t for t in timers if t.alive]
+        assert len(waiting) <= 1  # timers never pile up
+        return waiting[0] if waiting else None
+
+    return daemon, poll
+
+
+LOST = ToolUsage(tool="claude", error="no network", network_failed=True)
+
+
+def test_a_lost_connection_is_retried_soon_and_backs_off_to_the_poll(retrying):
+    daemon, poll = retrying
+    for expected in (15, 30, 60, 120):
+        timer = poll(_claude_usage(), LOST)
+        assert timer.delay == expected
+        assert not daemon._usage_due.is_set()
+        timer.fire()
+        assert daemon._usage_due.is_set()
+        daemon._usage_due.clear()
+    for _ in range(3):
+        assert poll(LOST) is None  # now the normal 180 second poll is the retry
+
+    assert poll(_claude_usage()) is None
+    assert poll(LOST).delay == 15  # a success starts the backoff over
+
+
+def test_other_failures_wait_for_the_normal_poll(retrying):
+    _, poll = retrying
+    for reason in ("HTTP Error 500: no", "rate limited · retry 2m", "signed out"):
+        assert poll(ToolUsage(tool="claude", error=reason), _claude_usage(stale=reason)) is None
+
+
+def test_a_poll_before_the_retry_is_due_is_not_a_backoff_step(retrying):
+    """At launch the priming poll and the loop's first poll run back to back."""
+    _, poll = retrying
+    first = poll(LOST)
+    second = poll(LOST)
+    assert second is not first and second.delay == 15
+
+
+def test_a_retry_that_came_due_before_a_poll_does_not_cause_a_second_one(retrying):
+    """At launch the slow setup check can outlast the first retry's delay."""
+    daemon, poll = retrying
+    poll(LOST).fire()
+    poll(_claude_usage())
+    assert not daemon._usage_due.is_set()
+
+
+def test_a_wake_during_a_poll_is_kept_for_the_next_one(retrying, monkeypatch: pytest.MonkeyPatch):
+    """A cswap switch that lands after the poll read the trees needs another poll."""
+    daemon, _ = retrying
+
+    def collect(profiles=None, **kw):
+        daemon._usage_due.set()
+        return [_claude_usage()], _now()
+
+    monkeypatch.setattr(serve_module, "collect_usage", collect)
+    daemon.poll_usage_once()
+    assert daemon._usage_due.is_set()
+
+
+def test_a_poll_that_starts_during_stop_keeps_the_loop_awake(retrying):
+    daemon, poll = retrying
+    daemon.stop()
+    poll(_claude_usage())
+    assert daemon._usage_due.is_set()
+
+
+def test_stop_cancels_the_retry(retrying):
+    daemon, poll = retrying
+    timer = poll(LOST)
+    daemon.stop()
+    assert not timer.alive
+    assert poll(LOST) is None  # a poll that finishes after stop() starts nothing
+
+
 # ----------------------------------------------- which account is paying now
 
 
