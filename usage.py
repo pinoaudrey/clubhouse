@@ -19,6 +19,7 @@ import getpass
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import sys
@@ -553,6 +554,98 @@ def _window_label(minutes) -> str:
     return f"{minutes}m"
 
 
+@dataclass
+class _RolloutScan:
+    """What one Codex rollout said about rate limits, and how far it was read.
+    Rollouts are append-only and reach hundreds of MB, so a file that grew is
+    read from `offset`, not from the start."""
+
+    mtime_ns: int = 0
+    size: int = 0
+    inode: int = 0
+    offset: int = 0  # end of the last complete line that was read
+    tail: bytes = b""  # the bytes just before `offset`, to prove the file only grew
+    # Read the whole file again next time. An event with no timestamp takes the
+    # file's mtime, which moves with every write, and an event on a line that has
+    # no newline yet can still change.
+    from_start: bool = False
+    latest: tuple[datetime, dict] | None = None
+    account_latest: tuple[datetime, dict] | None = None
+
+
+_ROLLOUT_TAIL_BYTES = 256
+_rollout_scans: dict[str, _RolloutScan] = {}
+
+
+def _newer(best: tuple[datetime, dict] | None, found: tuple[datetime, dict] | None):
+    if best is None or (found is not None and found[0] > best[0]):
+        return found
+    return best
+
+
+def _scan_rollout(path: Path) -> _RolloutScan | None:
+    """The newest rate-limit events in one rollout, or None when it cannot be
+    read. Reads only what was written since the last call."""
+    key = str(path)
+    known = _rollout_scans.get(key)
+    try:
+        with path.open("rb") as fh:
+            stat = os.fstat(fh.fileno())
+            if known and (known.mtime_ns, known.size, known.inode) == (
+                stat.st_mtime_ns, stat.st_size, stat.st_ino
+            ):
+                return known
+            scan = _resumed(fh, known, stat) or _RolloutScan()
+            fh.seek(scan.offset)
+            fallback_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+            for line in fh:
+                if line.endswith(b"\n"):
+                    scan.offset += len(line)
+                    scan.tail = line[-_ROLLOUT_TAIL_BYTES:]
+                elif b'"rate_limits"' in line:
+                    scan.from_start = True
+                if b'"rate_limits"' in line:
+                    _fold_rate_limits(scan, line, fallback_at)
+    except OSError:
+        return None
+    scan.mtime_ns, scan.size, scan.inode = stat.st_mtime_ns, stat.st_size, stat.st_ino
+    _rollout_scans[key] = scan
+    return scan
+
+
+def _resumed(fh, known: _RolloutScan | None, stat: os.stat_result) -> _RolloutScan | None:
+    """A copy of the known scan to continue from, or None when the file must be
+    read from the start: it was replaced, cut, or rewritten."""
+    if known is None or known.from_start or known.inode != stat.st_ino or stat.st_size < known.size:
+        return None
+    fh.seek(known.offset - len(known.tail))
+    if fh.read(len(known.tail)) != known.tail:
+        return None
+    return replace(known)
+
+
+def _fold_rate_limits(scan: _RolloutScan, line: bytes, fallback_at: datetime) -> None:
+    try:
+        event = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return
+    rl = (event.get("payload") or {}).get("rate_limits")
+    if not isinstance(rl, dict):
+        return
+    event_at = _parse_ts(event.get("timestamp"))
+    if event_at is None:
+        scan.from_start = True
+        event_at = fallback_at
+    if event_at.tzinfo is None:
+        event_at = event_at.replace(tzinfo=timezone.utc)
+    scan.latest = _newer(scan.latest, (event_at, rl))
+    # Codex can emit a model-specific limit alongside the account-wide one. The
+    # HUD has one Codex subscription, so it must show the account limit when it
+    # is present.
+    if rl.get("limit_id") == "codex":
+        scan.account_latest = _newer(scan.account_latest, (event_at, rl))
+
+
 def fetch_codex_usage(root: Path | None = None, scan: int = 40) -> ToolUsage:
     root = root or Path.home() / ".codex"
     sessions_dir = root / "sessions"
@@ -562,33 +655,14 @@ def fetch_codex_usage(root: Path | None = None, scan: int = 40) -> ToolUsage:
     latest: tuple[datetime, dict] | None = None
     account_latest: tuple[datetime, dict] | None = None
     for path in files:
-        fallback_at = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-        try:
-            with path.open(encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if '"rate_limits"' not in line:
-                        continue
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    payload = event.get("payload") or {}
-                    rl = payload.get("rate_limits")
-                    if isinstance(rl, dict):
-                        event_at = _parse_ts(event.get("timestamp")) or fallback_at
-                        if event_at.tzinfo is None:
-                            event_at = event_at.replace(tzinfo=timezone.utc)
-                        if latest is None or event_at > latest[0]:
-                            latest = (event_at, rl)
-                        # Codex can emit a model-specific limit alongside the
-                        # account-wide one. The HUD has one Codex subscription,
-                        # so it must show the account limit when it is present.
-                        if rl.get("limit_id") == "codex" and (
-                            account_latest is None or event_at > account_latest[0]
-                        ):
-                            account_latest = (event_at, rl)
-        except OSError:
+        found = _scan_rollout(path)
+        if found is None:
             continue
+        latest = _newer(latest, found.latest)
+        account_latest = _newer(account_latest, found.account_latest)
+    in_scan = {str(path) for path in files}
+    for key in [k for k in _rollout_scans if k not in in_scan]:
+        del _rollout_scans[key]
     latest = account_latest or latest
     if latest is None:
         return ToolUsage(tool="codex", error="no rate-limit data yet")
