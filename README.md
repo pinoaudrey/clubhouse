@@ -220,7 +220,9 @@ running Claude Code session polls it too.
 
 ## Safety
 
-The HTTP API has no authentication and permissive CORS, so it refuses to bind
-anything but loopback unless `AGENTHUD_SERVE_ALLOW_REMOTE=1` is set. No
+The HTTP API has no authentication, so it refuses to bind anything but loopback
+unless `AGENTHUD_SERVE_ALLOW_REMOTE=1` is set. It sends no CORS headers and
+rejects a request whose `Host` is not an IP address, `localhost`, or the `--host`
+value, so a web page open in your browser cannot read the snapshot. No
 credentials, tokens, or paths beyond an agent's working directory ever reach the
 snapshot.
