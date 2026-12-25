@@ -205,7 +205,7 @@ all-clear.
 | what can go stale | what happens |
 |---|---|
 | the Claude OAuth token (they last ~8h) | refreshed from the stored refresh token before it expires, and once more on a 401; the new token is written back so Claude Code and the HUD keep sharing one credential. The rest of the entry, such as MCP sign-ins, stays as it was |
-| a Keychain entry too long for `security -i` (4096 bytes) | the token is not refreshed, because the new one could not be saved; the pod says `login expired · open Claude Code to renew it` |
+| a Keychain entry too long for `security -i` (about 3.5 KB, so several MCP sign-ins) | the token is not refreshed, because the new one could not be saved; the pod says `login expired · open Claude Code to renew it` |
 | the refresh token itself, or a signed-out account | the reading keeps its last-good numbers and the pod says `signed out · run claude auth login`, then sits out 15 minutes rather than hammering a dead credential |
 | a locked Keychain | same, with `unlock Keychain or sign in to Claude Code` |
 | the usage endpoint rate-limiting us | exponential backoff from 2 to 15 minutes, and the pod says `rate limited · retry 4m` |

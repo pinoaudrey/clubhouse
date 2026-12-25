@@ -678,6 +678,57 @@ def test_a_refresh_keeps_the_mcp_sign_ins_in_the_keychain(monkeypatch: pytest.Mo
     assert keychain.writes[-1]["claudeAiOauth"]["refreshToken"] == "refresh-new"
 
 
+def test_a_login_that_changed_during_the_refresh_is_kept(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Claude Code renews its login, or the user signs in to another account,
+    while our refresh is on the wire. That login is newer than ours."""
+    import usage as usage_module
+
+    keychain = FakeKeychain(_expired_store())
+    monkeypatch.setattr(usage_module.subprocess, "run", keychain.run)
+    path = tmp_path / ".credentials.json"
+    path.write_text(json.dumps(_expired_store()))
+    newer = {"claudeAiOauth": {"accessToken": "tok-b", "refreshToken": "refresh-b"}}
+
+    def grant(*args, **kw):
+        keychain.store = newer
+        path.write_text(json.dumps(newer))
+        return _grant(*args, **kw)
+
+    profile = usage_module.ClaudeProfile(label="max", config_dir=tmp_path)
+    in_keychain = usage_module._keychain_claude_credentials()
+    in_file = usage_module._profile_credentials(profile)
+    monkeypatch.setattr(usage_module, "_post_json", grant)
+    usage_module._refreshed_or_signed_out(in_keychain)
+    usage_module._refreshed_or_signed_out(in_file)
+    assert keychain.writes == []
+    assert json.loads(path.read_text()) == newer
+
+
+def test_a_second_refresh_in_a_row_is_still_saved(monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+
+    keychain = FakeKeychain(_expired_store())
+    monkeypatch.setattr(usage_module.subprocess, "run", keychain.run)
+    grants = iter(["one", "two"])
+    monkeypatch.setattr(usage_module, "_post_json", lambda *a, **kw: {
+        "access_token": "tok", "refresh_token": next(grants), "expires_in": 28800})
+
+    creds = usage_module._refreshed_or_signed_out(usage_module._keychain_claude_credentials())
+    usage_module._refreshed_or_signed_out(creds)
+    assert keychain.store["claudeAiOauth"]["refreshToken"] == "two"
+
+
+def test_a_keychain_entry_printed_as_hex_is_read(monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+
+    store = _expired_store(mcpOAuth={"café": {"accessToken": "old"}})
+    text = json.dumps(store, ensure_ascii=False).encode().hex() + "\n"
+    result = type("Result", (), {"returncode": 0, "stdout": text})()
+    monkeypatch.setattr(usage_module.subprocess, "run", lambda *a, **kw: result)
+    assert usage_module._read_keychain_store("Claude Code-credentials") == store
+
+
 def test_a_refresh_keeps_the_mcp_sign_ins_in_the_credentials_file(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import usage as usage_module

@@ -178,12 +178,13 @@ def _profile_credentials(profile: ClaudeProfile) -> ClaudeCredentials | None:
     return _keychain_claude_credentials(_keychain_service(profile))
 
 
-def _read_keychain_store(service: str) -> dict | None:
+def _read_keychain_store(service: str, account: str | None = None) -> dict | None:
     """The whole JSON object in a Claude Code Keychain entry, or None when it's
     missing, locked, or not JSON."""
     try:
         out = subprocess.run(
-            ["security", "find-generic-password", "-s", service, "-w"],
+            ["security", "find-generic-password", *(["-a", account] if account else []),
+             "-s", service, "-w"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -195,7 +196,10 @@ def _read_keychain_store(service: str) -> dict | None:
     try:
         store = json.loads(out.stdout)
     except ValueError:
-        return None
+        try:  # `security` prints an entry with any non-ASCII character as hex
+            store = json.loads(bytes.fromhex(out.stdout))
+        except ValueError:
+            return None
     return store if isinstance(store, dict) else None
 
 
@@ -226,7 +230,7 @@ def _keychain_write_command(creds: ClaudeCredentials, store: dict) -> str:
         "add-generic-password -U",
         "-a", _security_quote(_keychain_account()),
         "-s", _security_quote(creds.keychain_service or ""),
-        "-w", _security_quote(json.dumps(store)),
+        "-w", _security_quote(json.dumps(store, separators=(",", ":"))),
     ]) + "\n"
 
 
@@ -240,6 +244,15 @@ def _can_write_back(creds: ClaudeCredentials) -> bool:
     return len(command.encode()) <= SECURITY_LINE_LIMIT - REFRESHED_LOGIN_HEADROOM
 
 
+def _login_changed(creds: ClaudeCredentials, current: dict) -> bool:
+    """True when the entry no longer holds the login that was refreshed: Claude
+    Code renewed it, or the user signed in to another account or signed out."""
+    read = creds.store.get("claudeAiOauth")
+    if not read:
+        return False
+    return (current.get("claudeAiOauth") or {}).get("refreshToken") != read.get("refreshToken")
+
+
 def _persist_credentials(creds: ClaudeCredentials) -> bool:
     """Write the login back where it came from, so Claude Code and the dashboard
     keep sharing one credential. This matters most when the server rotates the
@@ -247,9 +260,13 @@ def _persist_credentials(creds: ClaudeCredentials) -> bool:
     holding a dead one.
 
     Claude Code keeps other keys in the same entry, such as MCP sign-ins. Read
-    the entry again and replace the login only, so those keys survive."""
+    the entry again and replace the login only, so those keys survive. When the
+    login itself changed since we read it, it is newer than ours and stays."""
     if creds.file_path is not None:
-        store = {**(_read_json(creds.file_path) or creds.store), "claudeAiOauth": creds.oauth}
+        current = _read_json(creds.file_path) or creds.store
+        if _login_changed(creds, current):
+            return True
+        store = {**current, "claudeAiOauth": creds.oauth}
         try:
             creds.file_path.write_text(json.dumps(store))
             creds.file_path.chmod(0o600)
@@ -258,8 +275,11 @@ def _persist_credentials(creds: ClaudeCredentials) -> bool:
         return True
     if not creds.keychain_service:
         return False
-    store = {**(_read_keychain_store(creds.keychain_service) or creds.store),
-             "claudeAiOauth": creds.oauth}
+    # By account, because that is the item the write below lands on.
+    current = _read_keychain_store(creds.keychain_service, _keychain_account()) or creds.store
+    if _login_changed(creds, current):
+        return True
+    store = {**current, "claudeAiOauth": creds.oauth}
     # Fed over stdin rather than argv: a token in a command line is visible to
     # every process on the machine via `ps` for as long as the call runs.
     command = _keychain_write_command(creds, store)
@@ -325,7 +345,9 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
         # Non-fatal for this read, but the next process start would fall back to
         # the stale entry, so say so rather than failing silently.
         print("agenthud: refreshed a Claude token but could not write it back", file=sys.stderr)
-    return refreshed
+        return refreshed
+    # What the entry holds now, so a second refresh can tell it is still ours.
+    return replace(refreshed, store={**creds.store, "claudeAiOauth": oauth})
 
 
 def _parse_claude_usage(payload: dict) -> list[UsageWindow]:
