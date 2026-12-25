@@ -212,7 +212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Card panel
 
     private func hidePanel() {
-        panel?.orderOut(nil)
+        if let panel { PanelRelease.hideAndRelease(panel) }
+        panel = nil
         removeDismissMonitors()
     }
 
