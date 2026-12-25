@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -48,6 +49,31 @@ def _transcript(tree: Path, cwd: str, sid: str, lines: list[dict]) -> Path:
     return path
 
 
+def _title_line(title: str) -> str:
+    return json.dumps({"type": "ai-title", "aiTitle": title}, ensure_ascii=False) + "\n"
+
+
+def _append(path: Path, text: str | bytes) -> None:
+    with path.open("ab") as fh:
+        fh.write(text if isinstance(text, bytes) else text.encode())
+
+
+def _count_bytes_read(monkeypatch) -> list[int]:
+    """The size of every read activity.py makes from here on."""
+    import activity
+
+    sizes: list[int] = []
+
+    class Counting(io.FileIO):
+        def read(self, size=-1):
+            data = super().read(size)
+            sizes.append(len(data))
+            return data
+
+    monkeypatch.setattr(activity, "open", lambda path, mode: Counting(path, mode), raising=False)
+    return sizes
+
+
 def test_claude_transcript_path_matches_claude_code_layout(tmp_path: Path):
     from activity import claude_transcript_path
 
@@ -86,7 +112,7 @@ def test_claude_title_fallback_order(tmp_path: Path):
     assert claude_title({}, tmp_path) == ""
 
 
-def test_claude_title_reads_only_the_tail_and_caches_by_mtime(tmp_path: Path, monkeypatch):
+def test_claude_title_reads_only_the_tail_then_only_what_was_appended(tmp_path: Path, monkeypatch):
     import activity
 
     cwd = "/tmp/proj"
@@ -98,17 +124,68 @@ def test_claude_title_reads_only_the_tail_and_caches_by_mtime(tmp_path: Path, mo
     record = {"sessionId": "S1", "cwd": cwd}
     assert activity.claude_title(record, tmp_path) == "Recent title"
 
-    reads = []
-    real_tail = activity._tail_text
-    monkeypatch.setattr(activity, "_tail_text", lambda *a: reads.append(a) or real_tail(*a))
+    read = _count_bytes_read(monkeypatch)
     assert activity.claude_title(record, tmp_path) == "Recent title"
-    assert reads == []  # unchanged file, answered from the cache
+    assert read == []  # unchanged file, answered from the cache
 
-    with path.open("a") as fh:
-        fh.write(json.dumps({"type": "ai-title", "aiTitle": "Newest title"}) + "\n")
-    os.utime(path, (time.time() + 5, time.time() + 5))
+    _append(path, _title_line("Newest title"))
     assert activity.claude_title(record, tmp_path) == "Newest title"
-    assert len(reads) == 1
+    assert 0 < sum(read) < 2048  # not the 256 KB tail
+
+
+def test_claude_title_survives_long_output_after_it(tmp_path: Path):
+    from activity import _TITLE_TAIL_BYTES, _transcript_titles
+
+    path = tmp_path / "t.jsonl"
+    _append(path, _title_line("Real title"))
+    assert _transcript_titles(path)[0] == "Real title"
+
+    # one line longer than the tail, seen half-written and then whole
+    _append(path, '{"type": "user", "content": "' + "x" * (_TITLE_TAIL_BYTES + 1000))
+    assert _transcript_titles(path)[0] == "Real title"
+    _append(path, "x" * 5000 + '"}\n')
+    assert _transcript_titles(path)[0] == "Real title"
+    _append(path, _title_line("Next title"))
+    assert _transcript_titles(path)[0] == "Next title"
+
+
+def test_claude_title_rereads_a_half_written_line(tmp_path: Path):
+    from activity import _transcript_titles
+
+    path = tmp_path / "t.jsonl"
+    _append(path, _title_line("Old title"))
+    line = _title_line("Café title").encode()
+    cut = line.index("é".encode()) + 1  # in the middle of a character
+    _append(path, line[:cut])
+    assert _transcript_titles(path)[0] == "Old title"
+    _append(path, line[cut:])
+    assert _transcript_titles(path)[0] == "Café title"
+
+
+def test_claude_title_starts_over_when_the_transcript_is_not_the_same(tmp_path: Path):
+    from activity import _transcript_titles
+
+    path = tmp_path / "t.jsonl"
+    prompt = json.dumps({"type": "last-prompt", "lastPrompt": "do it"}) + "\n"
+    old = _title_line("Old title") + '{"type": "user"}\n' * 50
+
+    def seen_after(change) -> tuple[str, str]:
+        path.write_text(old)
+        assert _transcript_titles(path) == ("Old title", "")
+        change()
+        return _transcript_titles(path)
+
+    # shorter
+    assert seen_after(lambda: path.write_text(prompt)) == ("", "do it")
+
+    # another file moved into place, longer and with the same bytes at the offset
+    other = tmp_path / "new.jsonl"
+    other.write_text(" " * (len(_title_line("Old title")) - 1) + "\n"
+                     + '{"type": "user"}\n' * 50 + prompt)
+    assert seen_after(lambda: os.replace(other, path)) == ("", "do it")
+
+    # rewritten in place, and longer than before
+    assert seen_after(lambda: path.write_text(prompt * 100)) == ("", "do it")
 
 
 def test_codex_activity_working_then_idle(tmp_path: Path):

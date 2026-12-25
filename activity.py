@@ -78,10 +78,15 @@ _CLAUDE_STATES = {"busy": "working", "waiting": "waiting", "idle": "idle"}
 # newest of each sits near the end; the files themselves reach megabytes.
 _TITLE_TAIL_BYTES = 262144
 
-# transcript path -> (mtime, newest ai-title, newest last-prompt). A busy
-# session's transcript moves every poll, an idle one does not, so this keeps
-# the 2s activity poll from rereading tails that cannot have changed.
-_transcript_cache: dict[str, tuple[float, str, str]] = {}
+# Bytes kept from just before the read offset, to tell a transcript that grew
+# from one rewritten in place.
+_TITLE_CHECK_BYTES = 256
+
+# transcript path -> ((inode, size, mtime), offset after the last complete line,
+# the bytes just before that offset, newest ai-title, newest last-prompt). An
+# idle session's transcript is not opened again, and a busy one, which grows
+# every 2s poll, has only its new bytes read.
+_transcript_cache: dict[str, tuple[tuple[int, int, int], int, bytes, str, str]] = {}
 _TRANSCRIPT_CACHE_MAX = 256
 
 
@@ -116,22 +121,42 @@ def claude_transcript_path(tree: str | Path, cwd: str, session_id: str) -> Path:
 
 
 def _transcript_titles(path: Path) -> tuple[str, str]:
-    """(newest ai-title, newest last-prompt) from the transcript's tail, either
-    empty when the tail holds none."""
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return "", ""
+    """(newest ai-title, newest last-prompt) in the transcript, either empty when
+    none was seen. The first read covers the tail, later ones only what was
+    appended; a file that was replaced or rewritten starts over."""
     key = str(path)
     cached = _transcript_cache.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1], cached[2]
     ai_title = last_prompt = ""
-    for line in _tail_text(key, _TITLE_TAIL_BYTES).splitlines():
-        if '"ai-title"' not in line and '"last-prompt"' not in line:
+    start = 0
+    try:
+        st = path.stat()
+        stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if cached and cached[0] == stamp:
+            return cached[3], cached[4]
+        with open(key, "rb") as fh:
+            if cached and cached[0][0] == st.st_ino and cached[0][1] <= st.st_size:
+                _, offset, check, *titles = cached
+                fh.seek(offset - len(check))
+                if check and fh.read(len(check)) == check:
+                    start = offset
+                    ai_title, last_prompt = titles
+            skipped = st.st_size - start > _TITLE_TAIL_BYTES
+            if skipped:
+                start = st.st_size - _TITLE_TAIL_BYTES
+            fh.seek(start)
+            data = fh.read()
+            # A last line still being written stays past the offset, so the next
+            # read sees it whole.
+            offset = start + data.rfind(b"\n") + 1
+            fh.seek(max(0, offset - _TITLE_CHECK_BYTES))
+            check = fh.read(min(offset, _TITLE_CHECK_BYTES))
+    except OSError:
+        return "", ""
+    for line in data.split(b"\n")[skipped:]:  # after a skip, the first is partial
+        if b'"ai-title"' not in line and b'"last-prompt"' not in line:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(line.decode("utf-8", "replace"))
         except ValueError:
             continue
         kind = obj.get("type")
@@ -139,9 +164,9 @@ def _transcript_titles(path: Path) -> tuple[str, str]:
             ai_title = obj["aiTitle"].strip()
         elif kind == "last-prompt" and isinstance(obj.get("lastPrompt"), str) and obj["lastPrompt"].strip():
             last_prompt = obj["lastPrompt"]
-    if len(_transcript_cache) >= _TRANSCRIPT_CACHE_MAX:
+    if key not in _transcript_cache and len(_transcript_cache) >= _TRANSCRIPT_CACHE_MAX:
         _transcript_cache.clear()
-    _transcript_cache[key] = (mtime, ai_title, last_prompt)
+    _transcript_cache[key] = (stamp, offset, check, ai_title, last_prompt)
     return ai_title, last_prompt
 
 
