@@ -16,19 +16,27 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 # ---------------------------------------------------------------- agents
 
 
+@pytest.fixture(autouse=True)
+def _no_real_lsof(monkeypatch: pytest.MonkeyPatch):
+    import agents as agents_module
+
+    monkeypatch.setattr(agents_module, "_cwd_cache", {})
+    monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: "")
+
+
 def test_parse_ps_detects_only_terminal_agents():
-    from agents import _parse_ps
+    from agents import _parse_ps, _terminal_agents
 
     ps_output = """\
- 64028 ttys003   01:48:12 opencode
- 59001 ttys005      12:03 /Users/josephtutera/.local/bin/claude --resume abc-123
- 59002 ttys005      12:03 /bin/zsh -c codex --resume abc-123
-  1046 ??      07-09:23:04 /Applications/Claude.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler --monitor-self
- 30591 ??      07-03:02:18 node /Users/x/Repos/prototype-ehr/.claude/worktrees/foo/platform/node_modules/.bin/../tsx/dist/cli.mjs watch src/index.ts
- 60200 ttys007      03:45 node /Users/josephtutera/.nvm/versions/node/v24.14.1/bin/codex
- 61000 ttys008      01:10 nvim claude.md
+ 64028 ttys003   01:48:12 Fri Oct  2 16:17:44 2026 opencode
+ 59001 ttys005      12:03 Fri Oct  2 16:17:44 2026 /Users/josephtutera/.local/bin/claude --resume abc-123
+ 59002 ttys005      12:03 Fri Oct  2 16:17:44 2026 /bin/zsh -c codex --resume abc-123
+  1046 ??      07-09:23:04 Fri Oct  2 16:17:44 2026 /Applications/Claude.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler --monitor-self
+ 30591 ??      07-03:02:18 Fri Oct  2 16:17:44 2026 node /Users/x/Repos/prototype-ehr/.claude/worktrees/foo/platform/node_modules/.bin/../tsx/dist/cli.mjs watch src/index.ts
+ 60200 ttys007      03:45 Fri Oct  2 16:17:44 2026 node /Users/josephtutera/.nvm/versions/node/v24.14.1/bin/codex
+ 61000 ttys008      01:10 Fri Oct  2 16:17:44 2026 nvim claude.md
 """
-    agents = _parse_ps(ps_output)
+    agents = _terminal_agents(_parse_ps(ps_output))
     tools = sorted(a.tool for a in agents)
     # claude comes from its session records instead; shell wrapper, desktop app,
     # dev server, and editor are all excluded
@@ -40,14 +48,14 @@ def test_parse_ps_detects_only_terminal_agents():
 
 
 def test_parse_ps_keeps_one_codex_agent_per_terminal():
-    from agents import _parse_ps
+    from agents import _parse_ps, _terminal_agents
 
     ps_output = """\
- 60200 ttys007      03:45 node /Users/josephtutera/.nvm/versions/node/v24.14.1/bin/codex
- 60201 ttys007      03:45 /Users/josephtutera/.nvm/versions/node/v24.14.1/lib/node_modules/@openai/codex/vendor/bin/codex
+ 60200 ttys007      03:45 Fri Oct  2 16:17:44 2026 node /Users/josephtutera/.nvm/versions/node/v24.14.1/bin/codex
+ 60201 ttys007      03:45 Fri Oct  2 16:17:44 2026 /Users/josephtutera/.nvm/versions/node/v24.14.1/lib/node_modules/@openai/codex/vendor/bin/codex
 """
 
-    agents = _parse_ps(ps_output)
+    agents = _terminal_agents(_parse_ps(ps_output))
 
     assert [(agent.tool, agent.pid, agent.tty) for agent in agents] == [("codex", 60200, "ttys007")]
 
@@ -94,29 +102,26 @@ class _Result:
         self.stdout = stdout
 
 
-def _fake_ps(monkeypatch: pytest.MonkeyPatch, rows: dict[int, tuple[str, str, str]]):
-    """Answer the `ps -p` liveness query with `rows` (pid -> tty, etime,
-    lstart); any pid not listed is dead. Records the env it was asked under."""
+def _fake_ps(monkeypatch: pytest.MonkeyPatch, rows: dict[int, tuple[str, str, str]], command: str = "claude"):
+    """Answer the process scan with `rows` (pid -> tty, etime, lstart); any pid not
+    listed is dead. Records the env of each scan."""
     import agents as agents_module
 
     calls = []
 
     def fake_run(cmd, **kwargs):
-        if cmd[0] == "ps" and "-p" in cmd:
-            calls.append(kwargs.get("env") or {})
-            wanted = {int(p) for p in cmd[cmd.index("-p") + 1].split(",")}
-            return _Result("".join(
-                f"{pid} {tty} {etime} {lstart}\n"
-                for pid, (tty, etime, lstart) in rows.items() if pid in wanted
-            ))
-        return _Result("")
+        assert cmd[0] == "ps"
+        calls.append(kwargs.get("env") or {})
+        return _Result("".join(
+            f"{pid} {tty} {etime} {lstart} {command}\n" for pid, (tty, etime, lstart) in rows.items()
+        ))
 
     monkeypatch.setattr(agents_module.subprocess, "run", fake_run)
     return calls
 
 
 def test_claude_sessions_keep_desktop_and_drop_headless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from agents import claude_sessions
+    from agents import running_agents
 
     tree = tmp_path / ".claude"
     _write_records(
@@ -131,7 +136,7 @@ def test_claude_sessions_keep_desktop_and_drop_headless(tmp_path: Path, monkeypa
         300: ("??", "05:00", _PROC_START),
     })
 
-    agents = {a.pid: a for a in claude_sessions([tree])}
+    agents = {a.pid: a for a in running_agents([tree])}
     assert sorted(agents) == [100, 200]
     cli, desktop = agents[100], agents[200]
     assert (cli.surface, cli.tty, cli.state, cli.label) == ("terminal", "ttys012", "waiting", "input needed")
@@ -141,11 +146,11 @@ def test_claude_sessions_keep_desktop_and_drop_headless(tmp_path: Path, monkeypa
     assert cli.elapsed == "12m"
     assert cli.state_since == datetime.fromtimestamp(1790963152.570, tz=timezone.utc)
     # procStart is written in UTC, so the comparison must read lstart in UTC too
-    assert calls and calls[0].get("TZ") == "UTC"
+    assert [env.get("TZ") for env in calls] == ["UTC"]
 
 
 def test_claude_sessions_drop_dead_and_reused_pids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from agents import claude_sessions
+    from agents import running_agents
 
     tree = tmp_path / ".claude"
     _write_records(
@@ -158,11 +163,11 @@ def test_claude_sessions_drop_dead_and_reused_pids(tmp_path: Path, monkeypatch: 
         200: ("ttys002", "00:30", "Fri Oct  2 18:00:00 2026"),
         300: ("ttys003", "00:30", "Fri Oct 2 16:17:44 2026"),  # spacing differs, same time
     })
-    assert [a.pid for a in claude_sessions([tree])] == [300]
+    assert [a.pid for a in running_agents([tree])] == [300]
 
 
 def test_claude_sessions_without_proc_start_check_the_start_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from agents import claude_sessions
+    from agents import running_agents
 
     tree = tmp_path / ".claude"
     started_ms = int(datetime(2026, 10, 2, 16, 17, 45, tzinfo=timezone.utc).timestamp() * 1000)
@@ -174,11 +179,11 @@ def test_claude_sessions_without_proc_start_check_the_start_time(tmp_path: Path,
         100: ("ttys001", "00:30", "Fri Oct  2 16:17:44 2026"),  # started before the session did
         200: ("ttys002", "00:30", "Fri Oct  2 19:00:00 2026"),  # started after it: a reused pid
     })
-    assert [a.pid for a in claude_sessions([tree])] == [100]
+    assert [a.pid for a in running_agents([tree])] == [100]
 
 
 def test_claude_sessions_read_every_config_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from agents import claude_sessions
+    from agents import running_agents
 
     _write_records(tmp_path / ".claude", _record(100))
     _write_records(tmp_path / "cswap-profile", _record(200, entrypoint="claude-desktop"))
@@ -186,7 +191,7 @@ def test_claude_sessions_read_every_config_tree(tmp_path: Path, monkeypatch: pyt
         100: ("ttys001", "00:30", _PROC_START),
         200: ("??", "00:30", _PROC_START),
     })
-    found = claude_sessions([tmp_path / ".claude", tmp_path / "cswap-profile"])
+    found = running_agents([tmp_path / ".claude", tmp_path / "cswap-profile"])
     assert sorted(a.pid for a in found) == [100, 200]
 
 
@@ -195,19 +200,49 @@ def test_running_agents_joins_claude_records_and_the_ps_scan(tmp_path: Path, mon
 
     tree = tmp_path / ".claude"
     _write_records(tree, _record(56817, sessionId="sess-4b5d", name="Fix the login", nameSource="user"))
+    # the terminal claude shows up in ps too; its record is what counts
+    ps = _Result(f"56817 ttys003 05:00 {_PROC_START} claude\n60200 ttys007 03:45 {_PROC_START} codex\n")
+    monkeypatch.setattr(agents_module.subprocess, "run", lambda cmd, **kwargs: ps)
+    monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: "/Users/you/Repos/api")
 
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "ps" and "-p" in cmd:
-            return _Result(f"56817 ttys003 05:00 {_PROC_START}\n")
-        if cmd[0] == "ps":
-            # the terminal claude shows up in ps too; its record is what counts
-            return _Result("56817 ttys003 05:00 claude\n60200 ttys007 03:45 codex\n")
-        if cmd[0] == "lsof":
-            return _Result("p60200\nn/Users/josephtutera/Repos/api\n")
-        return _Result("")
-
-    monkeypatch.setattr(agents_module.subprocess, "run", fake_run)
     agents = agents_module.running_agents([tree])
     assert [(a.tool, a.pid) for a in agents] == [("claude", 56817), ("codex", 60200)]
     assert agents[0].session_id == "sess-4b5d" and agents[0].title == "Fix the login"
-    assert agents[1].cwd == "/Users/josephtutera/Repos/api" and agents[1].surface == "terminal"
+    assert agents[1].cwd == "/Users/you/Repos/api" and agents[1].surface == "terminal"
+
+
+def test_a_process_is_asked_for_its_directory_once_a_minute(monkeypatch: pytest.MonkeyPatch):
+    import agents as agents_module
+
+    asked: list[int] = []
+    clock = [1000.0]
+    monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: (asked.append(pid), "/Users/you/api")[1])
+    monkeypatch.setattr(agents_module.time, "monotonic", lambda: clock[0])
+
+    _fake_ps(monkeypatch, {60200: ("ttys007", "03:45", _PROC_START)}, command="codex")
+    for _ in range(3):
+        [agent] = agents_module.running_agents([])
+        assert agent.cwd == "/Users/you/api"
+    assert asked == [60200]
+
+    clock[0] += agents_module._CWD_TTL_SECONDS
+    agents_module.running_agents([])
+    assert asked == [60200, 60200]
+
+    # a reused pid is a new process, whatever the cache says
+    _fake_ps(monkeypatch, {60200: ("ttys007", "00:01", "Fri Oct  2 18:00:00 2026")}, command="codex")
+    agents_module.running_agents([])
+    assert asked == [60200, 60200, 60200]
+
+    _fake_ps(monkeypatch, {})
+    agents_module.running_agents([])
+    assert agents_module._cwd_cache == {}
+
+
+def test_a_failed_directory_read_is_tried_again(monkeypatch: pytest.MonkeyPatch):
+    import agents as agents_module
+
+    answers = ["", "/Users/you/api"]
+    monkeypatch.setattr(agents_module, "_cwd_for_pid", lambda pid: answers.pop(0))
+    _fake_ps(monkeypatch, {60200: ("ttys007", "03:45", _PROC_START)}, command="codex")
+    assert [agents_module.running_agents([])[0].cwd for _ in range(2)] == ["", "/Users/you/api"]

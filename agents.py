@@ -19,6 +19,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -83,30 +84,80 @@ def _elapsed(etime: str) -> str:
     return f"{max(total_min, 1)}m"
 
 
-def _parse_ps(output: str) -> list[RunningAgent]:
+@dataclass(frozen=True)
+class _Process:
+    pid: int
+    tty: str
+    etime: str
+    lstart: str
+    command: str
+
+
+def _processes() -> list[_Process]:
+    """Every process on the machine, from one `ps`, in pid order.
+
+    `lstart` is read in UTC with the C locale, because that is how Claude Code
+    writes the `procStart` it compares against ("Fri Oct  2 16:17:44 2026")."""
+    try:
+        out = subprocess.run(
+            ["ps", "ax", "-ww", "-o", "pid=,tty=,etime=,lstart=,command="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return _parse_ps(out.stdout)
+
+
+def _parse_ps(output: str) -> list[_Process]:
+    processes = []
+    for line in output.splitlines():
+        parts = line.split(None, 8)  # lstart is five words
+        if len(parts) == 9 and parts[0].isdigit():
+            pid, tty, etime, *lstart, command = parts
+            processes.append(_Process(int(pid), tty, etime, " ".join(lstart), command))
+    return processes
+
+
+def _terminal_agents(processes: list[_Process]) -> list[RunningAgent]:
     agents = []
     codex_ttys: set[str] = set()
-    for line in output.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) < 4:
-            continue
-        pid, tty, etime, cmdline = parts
-        if tty == "??" or _EXCLUDE.search(cmdline):
+    for proc in processes:
+        if proc.tty == "??" or _EXCLUDE.search(proc.command):
             continue
         for tool, pattern in _TOOL_PATTERNS.items():
-            if pattern.search(cmdline):
+            if pattern.search(proc.command):
                 # The Codex CLI is a Node wrapper around a native binary. Both
                 # processes share the terminal, but represent one interactive
                 # session. `ps ax` is PID ordered, so the wrapper arrives first.
-                if tool == "codex" and tty in codex_ttys:
+                if tool == "codex" and proc.tty in codex_ttys:
                     break
-                agents.append(
-                    RunningAgent(tool=tool, pid=int(pid), tty=tty, elapsed=_elapsed(etime), cwd="")
-                )
+                agents.append(RunningAgent(tool=tool, pid=proc.pid, tty=proc.tty,
+                                           elapsed=_elapsed(proc.etime), cwd=_cwd_for(proc)))
                 if tool == "codex":
-                    codex_ttys.add(tty)
+                    codex_ttys.add(proc.tty)
                 break
     return agents
+
+
+# pid -> (lstart, when it was read, cwd). A terminal CLI keeps the directory it
+# started in, so one `lsof` a minute is enough for a process.
+_CWD_TTL_SECONDS = 60.0
+_cwd_cache: dict[int, tuple[str, float, str]] = {}
+
+
+def _cwd_for(proc: _Process) -> str:
+    now = time.monotonic()
+    known = _cwd_cache.get(proc.pid)
+    if known and known[0] == proc.lstart and now - known[1] < _CWD_TTL_SECONDS:
+        return known[2]
+    cwd = _cwd_for_pid(proc.pid)
+    if cwd:
+        _cwd_cache[proc.pid] = (proc.lstart, now, cwd)
+    return cwd
 
 
 def _cwd_for_pid(pid: int) -> str:
@@ -132,31 +183,6 @@ def _read_json(path: str | Path) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _process_table(pids: list[int]) -> dict[int, tuple[str, str, str]]:
-    """pid -> (tty, etime, lstart) for each pid that is alive right now.
-
-    `lstart` is read in UTC with the C locale, because that is how Claude Code
-    writes the `procStart` it compares against ("Fri Oct  2 16:17:44 2026")."""
-    if not pids:
-        return {}
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "pid=,tty=,etime=,lstart=", "-p", ",".join(str(p) for p in pids)],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    table = {}
-    for line in out.stdout.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4 and parts[0].isdigit():
-            table[int(parts[0])] = (parts[1], parts[2], " ".join(parts[3].split()))
-    return table
 
 
 def _parse_lstart(text: str) -> float | None:
@@ -185,10 +211,12 @@ def _same_process(record: dict, lstart: str) -> bool:
     return began <= started_ms / 1000 + 1  # lstart has one-second resolution
 
 
-def claude_sessions(trees: list[str | Path]) -> list[RunningAgent]:
-    """Every live interactive Claude Code session across the given config trees,
-    from the per-pid records Claude Code writes, with status and title attached."""
-    records: dict[int, tuple[dict, Path]] = {}
+_Records = dict[int, tuple[dict, Path]]
+
+
+def _claude_records(trees: list[str | Path]) -> _Records:
+    """pid -> (record, tree) for every interactive session on record, live or not."""
+    records: _Records = {}
     for tree in trees:
         for path in glob.glob(str(Path(tree) / "sessions" / "*.json")):
             stem = Path(path).stem
@@ -198,13 +226,18 @@ def claude_sessions(trees: list[str | Path]) -> list[RunningAgent]:
             if not record or record.get("entrypoint") in _HEADLESS_ENTRYPOINTS:
                 continue
             records.setdefault(int(stem), (record, Path(tree)))
-    table = _process_table(sorted(records))
+    return records
+
+
+def _claude_sessions(records: _Records, processes: list[_Process]) -> list[RunningAgent]:
+    """Every live interactive Claude Code session, from the per-pid records Claude
+    Code writes, with status and title attached."""
+    table = {proc.pid: proc for proc in processes}
     agents = []
     for pid, (record, tree) in records.items():
         proc = table.get(pid)
-        if proc is None or not _same_process(record, proc[2]):
+        if proc is None or not _same_process(record, proc.lstart):
             continue
-        tty, etime, _ = proc
         desktop = record.get("entrypoint") == "claude-desktop"
         status = claude_status(record)
         cwd = record.get("cwd") if isinstance(record.get("cwd"), str) else ""
@@ -212,8 +245,8 @@ def claude_sessions(trees: list[str | Path]) -> list[RunningAgent]:
         agents.append(RunningAgent(
             tool="claude",
             pid=pid,
-            tty="" if desktop or tty in ("??", "-") else tty,
-            elapsed=_elapsed(etime),
+            tty="" if desktop or proc.tty in ("??", "-") else proc.tty,
+            elapsed=_elapsed(proc.etime),
             cwd=cwd,
             title=claude_title(record, tree),
             session_id=status.session_id,
@@ -228,20 +261,13 @@ def claude_sessions(trees: list[str | Path]) -> list[RunningAgent]:
 
 def running_agents(trees: list[str | Path] | None = None) -> list[RunningAgent]:
     """Claude sessions from their per-pid records in every config tree, plus
-    the other CLIs from the process table."""
-    agents = claude_sessions(config_trees() if trees is None else trees)
-    try:
-        out = subprocess.run(
-            ["ps", "ax", "-o", "pid=,tty=,etime=,command=", "-ww"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        out = None
-    if out is not None:
-        for agent in _parse_ps(out.stdout):
-            agent.cwd = _cwd_for_pid(agent.pid)
-            agents.append(agent)
+    the other CLIs, both checked against one read of the process table. This runs
+    every two seconds, so each process it starts counts."""
+    records = _claude_records(config_trees() if trees is None else trees)
+    processes = _processes()
+    agents = [*_claude_sessions(records, processes), *_terminal_agents(processes)]
+    alive = {proc.pid for proc in processes}
+    for pid in [p for p in _cwd_cache if p not in alive]:
+        del _cwd_cache[pid]
     agents.sort(key=lambda a: (a.tool, a.pid))
     return agents
