@@ -36,7 +36,11 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 - Subscription usage polls every 180 seconds, always through usage.py's cache and
   429 backoff, because the Anthropic usage endpoint is rate-limited per account
   and shared with every live Claude Code session. This daemon is meant to be the
-  single resident poller.
+  single resident poller. The accounts are read in parallel and each one is
+  published when it answers. Until then it keeps its last reading, or is absent
+  if it has none.
+- The `value` block polls every 180 seconds on its own, so a slow price list or
+  log scan does not hold back the quota numbers.
 - Live activity (running agents and their state) polls every 2 seconds, since it
   is cheap on-disk reads plus two `ps` calls. A session's title comes from a
   bounded tail of its transcript, reread only when the file changes.
@@ -78,7 +82,7 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 | `generated_at` | ISO8601 string with offset | When this snapshot was built (UTC). |
 | `subscriptions` | array | One entry per Claude account plus Codex. OpenCode is BYOK, not a subscription, so it never appears here. |
 | `agents` | array | Every running claude / codex / opencode session detected right now: terminal sessions, plus Claude Desktop app sessions. |
-| `value` | object or null | Dollar value delivered vs. subscription cost. `null` when the pricing collector is unavailable. |
+| `value` | object or null | Dollar value delivered vs. subscription cost. `null` before the first price read, and when the pricing collector is unavailable. |
 | `soonest_reset` | object or null | The single earliest-resetting window across all subscriptions, or `null` when no window reports a reset time. |
 | `setup` | object or null | Whether the shared agent setup in `~/.agents` is healthy, verbatim from `check-setup.sh --json`. `null` means the question could not be asked — **never that the setup is fine**. |
 | `swap` | object or null | claude-swap's account rotation state: the managed slots, which one holds the default profile's credential, and whether the auto-rotator is alive. `null` means cswap is absent or could not answer — the card omits the auto-rotation state from the ACCOUNTS rule, **never renders it as "rotation off"**. |

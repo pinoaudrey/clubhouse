@@ -387,7 +387,8 @@ def _cswap_fallback(subscriptions, by_id, index, swap, now, soonest) -> tuple:
     for account in swap.get("accounts", []):
         org = account.get("organization_uuid") or ""
         reading = readings.get(org)
-        if not org or org in by_org or reading is None:
+        # A tree whose first reading is still pending has no card yet, so cswap's stays.
+        if not org or by_org.get(org) in by_id or reading is None:
             continue
         sub_id = f"claude-{org[:8]}"
         entry, soonest = _subscription_entry(
@@ -520,7 +521,7 @@ def write_snapshot_atomic(path: Path, snapshot: dict) -> None:
     temp file in the same directory, then os.replace onto the target. The temp
     file is always cleaned up, so a serialization error can't orphan a .tmp."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "w") as fh:
             json.dump(snapshot, fh, indent=2)
@@ -546,6 +547,7 @@ class HudDaemon:
     def __init__(self, cache_path: Path | None = None):
         self.cache_path = cache_path or _default_cache_path()
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._usages: list = []
         self._fetched_at: datetime | None = None
         self._profiles: list = []
@@ -577,17 +579,39 @@ class HudDaemon:
             changed = comparable != self._last_comparable
             self._last_comparable = comparable
         if changed:
-            write_snapshot_atomic(self.cache_path, snapshot)
+            # Several polls can publish at once. Each write takes the newest
+            # snapshot, so an older one never lands last.
+            with self._write_lock:
+                write_snapshot_atomic(self.cache_path, self.snapshot())
 
     def poll_usage_once(self) -> None:
         # One discovery, shared: reading the trees twice could hand build_snapshot
         # a usage list and a profile list that disagree about what exists.
         profiles = claude_profiles()
-        usages, fetched_at = collect_usage(profiles)  # via usage.py's cache + 429 backoff
-        value = _collect_value()
+        # Until a source answers, its card stays as the previous poll left it. The
+        # reading and its profile move together: a tree that changed accounts must
+        # not show the old numbers under the new name.
+        readings = {u.config_dir or u.tool: u for u in self._usages}
+        known = {str(p.config_dir): p for p in self._profiles}
+        found = {str(p.config_dir): p for p in profiles}
+
+        def publish(usage, fetched_at) -> None:
+            key = usage.config_dir or usage.tool
+            readings[key] = usage
+            if key in found:
+                known[key] = found[key]
+            with self._lock:
+                self._usages = [readings[k] for k in (*found, "codex", "opencode") if k in readings]
+                # A tree with no reading yet is listed too: a label depends on
+                # which other accounts exist, and must not change as they answer.
+                self._profiles = [known.get(k, found[k]) for k in found]
+                self._fetched_at = fetched_at
+            self._rebuild()
+
+        # via usage.py's cache + 429 backoff
+        usages, fetched_at = collect_usage(profiles, on_reading=publish)
         with self._lock:
-            self._usages, self._fetched_at = usages, fetched_at
-            self._profiles, self._value = profiles, value
+            self._usages, self._fetched_at, self._profiles = usages, fetched_at, profiles
         self._rebuild()
 
     def poll_activity_once(self) -> None:
@@ -617,6 +641,14 @@ class HudDaemon:
         decisions = collect_decisions()
         with self._lock:
             self._decisions = decisions
+        self._rebuild()
+
+    def poll_value_once(self) -> None:
+        # On its own thread: the price list download and the log scan are slow,
+        # and the quota numbers must not wait for them.
+        value = _collect_value()
+        with self._lock:
+            self._value = value
         self._rebuild()
 
     def poll_swap_once(self) -> None:
@@ -649,6 +681,7 @@ class HudDaemon:
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
                                    (self.poll_static_once, STATIC_POLL_SECONDS, None),
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),
+                                   (self.poll_value_once, USAGE_POLL_SECONDS, None),
                                    (self.poll_activity_once, ACTIVITY_POLL_SECONDS, None)):
             thread = threading.Thread(target=self._loop, args=(fn, interval, wake), daemon=True)
             thread.start()

@@ -8,6 +8,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ from serve import (
     make_server,
     write_snapshot_atomic,
 )
-from subscriptions import claude_profiles
+from subscriptions import ClaudeOrg, ClaudeProfile, claude_profiles
 from usage import ToolUsage, UsageWindow
 
 MAX_ORG = "3f3b964d-1111-2222-3333-444444444444"
@@ -533,7 +534,7 @@ def test_daemon_writes_file_only_on_content_change(tmp_path: Path, monkeypatch: 
     # stable reading: same objects and same fetched_at each poll, so only
     # generated_at would differ between rebuilds
     usages, fetched_at, agents = _fake_usages(), _now(), _fake_agents()
-    monkeypatch.setattr(serve_module, "collect_usage", lambda profiles=None: (usages, fetched_at))
+    monkeypatch.setattr(serve_module, "collect_usage", lambda profiles=None, on_reading=None: (usages, fetched_at))
     monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
     monkeypatch.setattr(serve_module, "running_agents", lambda: agents)
     monkeypatch.setattr(serve_module, "enrich", lambda a, **kw: a)
@@ -552,12 +553,275 @@ def test_daemon_writes_file_only_on_content_change(tmp_path: Path, monkeypatch: 
     assert snap["subscriptions"] and snap["agents"]
 
 
+# ---------------------------------------------------------------- slow sources
+
+
+class _Sources:
+    """Fake Claude, Codex, and opencode sources. A test holds one with hold()."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *orgs: str):
+        import usage as usage_module
+
+        self.pct = 40.0
+        self.gates: dict[str, threading.Event] = {}
+        self.profiles = [
+            ClaudeProfile(label=f"t{i}", config_dir=Path(f"/x/t{i}"), default=i == 0,
+                          org=ClaudeOrg(uuid=org, name=org))
+            for i, org in enumerate(orgs)
+        ]
+        monkeypatch.setattr(serve_module, "claude_profiles", lambda: list(self.profiles))
+        monkeypatch.setattr(usage_module, "fetch_claude_usage_for", lambda p, force=False: self.read(p.label))
+        monkeypatch.setattr(usage_module, "fetch_codex_usage", lambda: self.read("codex", "codex"))
+        monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: ToolUsage(tool="opencode"))
+
+    def hold(self, name: str) -> threading.Event:
+        self.gates[name] = threading.Event()
+        return self.gates[name]
+
+    def read(self, name: str, tool: str = "claude") -> ToolUsage:
+        pct = self.pct
+        if name in self.gates:
+            assert self.gates[name].wait(10)
+        return ToolUsage(tool=tool, windows=[UsageWindow("5h", pct)])
+
+
+class _Watched(HudDaemon):
+    """Records the cards of each rebuild, and lets a test wait for a state."""
+
+    def __init__(self, path: Path):
+        self.seen: list[list[tuple]] = []
+        self.rebuilt = threading.Condition()
+        super().__init__(cache_path=path)
+
+    def _rebuild(self) -> None:
+        super()._rebuild()
+        with self.rebuilt:
+            self.seen.append(self.cards())
+            self.rebuilt.notify_all()
+
+    def cards(self) -> list[tuple]:
+        return [(s["label"], s["windows"][0]["pct_left"]) for s in self.snapshot()["subscriptions"]]
+
+    def wait_for(self, cards: list[tuple]) -> None:
+        with self.rebuilt:
+            assert self.rebuilt.wait_for(lambda: self.cards() == cards, 10), self.cards()
+
+
+def _in_thread(fn) -> threading.Thread:
+    thread = threading.Thread(target=fn, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_hung_account_holds_back_only_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B", "C")
+    gate = sources.hold("t0")
+    daemon = _Watched(tmp_path / "hud.json")
+    poll = _in_thread(daemon.poll_usage_once)
+
+    others = [("Claude B", 60.0), ("Claude C", 60.0), ("Codex", 60.0)]
+    daemon.wait_for(others)
+    assert poll.is_alive()
+    gate.set()
+    poll.join(10)
+    assert daemon.cards() == [("Claude A", 60.0), *others]  # default tree first
+    on_disk = json.loads((tmp_path / "hud.json").read_text())
+    assert on_disk["subscriptions"] == daemon.snapshot()["subscriptions"]
+
+
+def test_a_pending_account_keeps_its_last_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B")
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+    daemon.seen.clear()
+
+    gate = sources.hold("t0")
+    sources.pct = 70.0
+    poll = _in_thread(daemon.poll_usage_once)
+    daemon.wait_for([("Claude A", 60.0), ("Claude B", 30.0), ("Codex", 30.0)])
+    gate.set()
+    poll.join(10)
+    assert daemon.cards() == [("Claude A", 30.0), ("Claude B", 30.0), ("Codex", 30.0)]
+    # no card left, came back, or moved at any point
+    assert {tuple(label for label, _ in cards) for cards in daemon.seen} == {("Claude A", "Claude B", "Codex")}
+
+
+def test_a_tree_that_changed_accounts_never_shows_the_old_numbers_under_the_new_name(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A")
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+
+    gate = sources.hold("t0")
+    sources.pct = 70.0
+    sources.profiles[0] = replace(sources.profiles[0], org=ClaudeOrg(uuid="B", name="B"))
+    poll = _in_thread(daemon.poll_usage_once)
+    daemon.wait_for([("Claude A", 60.0), ("Codex", 30.0)])
+    gate.set()
+    poll.join(10)
+    assert daemon.cards() == [("Claude B", 30.0), ("Codex", 30.0)]
+
+
+def test_a_switch_during_a_poll_is_read_again_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "C")
+    gate = sources.hold("t1")
+    slot = {"active_slot": 1, "accounts": []}
+    monkeypatch.setattr(serve_module, "collect_swap", lambda: dict(slot))
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_swap_once()
+    loop = _in_thread(lambda: daemon._loop(daemon.poll_usage_once, 60, daemon._usage_due))
+    try:
+        daemon.wait_for([("Claude A", 60.0), ("Codex", 60.0)])
+        slot["active_slot"] = 2
+        sources.profiles[0] = replace(sources.profiles[0], org=ClaudeOrg(uuid="B", name="B"))
+        sources.pct = 70.0
+        daemon.poll_swap_once()
+        gate.set()  # t1 took its number before the switch
+        daemon.wait_for([("Claude B", 30.0), ("Claude C", 30.0), ("Codex", 30.0)])
+    finally:
+        gate.set()
+        daemon.stop()
+        loop.join(10)
+    assert not loop.is_alive()
+
+
+def test_stop_during_a_poll_ends_the_loop_after_that_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A")
+    gate = sources.hold("t0")
+    daemon = _Watched(tmp_path / "hud.json")
+    loop = _in_thread(lambda: daemon._loop(daemon.poll_usage_once, 60, daemon._usage_due))
+    daemon.wait_for([("Codex", 60.0)])
+    daemon.stop()
+    gate.set()
+    loop.join(10)
+    assert not loop.is_alive()
+    assert daemon.cards() == [("Claude A", 60.0), ("Codex", 60.0)]
+
+
+def test_a_tree_that_disappears_takes_only_its_own_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B")
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+    del sources.profiles[1]
+    daemon.poll_usage_once()
+    assert daemon.cards() == [("Claude A", 60.0), ("Codex", 60.0)]
+
+
+def test_a_new_tree_keeps_the_card_cswap_gave_its_account_until_it_answers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sources = _Sources(monkeypatch, "A", "B")
+    tree_b = sources.profiles.pop()
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon._swap = {
+        "accounts": [{"slot": 2, "organization_uuid": "B", "alias": "b", "active": False}],
+        "readings": {"B": ToolUsage(tool="claude", windows=[UsageWindow("5h", 10.0)])}}
+    daemon.poll_usage_once()
+    assert ("Claude B", 90.0) in daemon.cards()
+    daemon.seen.clear()
+
+    sources.profiles.append(tree_b)
+    gate = sources.hold("t1")
+    poll = _in_thread(daemon.poll_usage_once)
+    daemon.wait_for([("Claude A", 60.0), ("Codex", 60.0), ("Claude B", 90.0)])
+    gate.set()
+    poll.join(10)
+    assert all("Claude B" in [label for label, _ in cards] for cards in daemon.seen)
+    assert ("Claude B", 60.0) in daemon.cards()
+
+
+def test_a_label_does_not_change_when_the_next_account_answers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Two organizations on one plan are told apart by name, from the first answer on."""
+    sources = _Sources(monkeypatch, "A", "B")
+    sources.profiles = [replace(p, org=replace(p.org, type="claude_team")) for p in sources.profiles]
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+    labels = {label for cards in daemon.seen for label, _ in cards}
+    assert labels == {label for label, _ in daemon.cards()}
+
+
+def test_a_hung_price_list_does_not_hold_back_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _Sources(monkeypatch, "A")
+    pricing_started, prices = threading.Event(), threading.Event()
+
+    def slow_value():
+        pricing_started.set()
+        assert prices.wait(10)
+        return {"today_usd": 1.0}
+
+    monkeypatch.setattr(serve_module, "_collect_value", slow_value)
+    for name in ("collect_setup", "collect_swap", "collect_static", "collect_decisions"):
+        monkeypatch.setattr(serve_module, name, lambda: None)
+    monkeypatch.setattr(serve_module, "running_agents", lambda: [])
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.start_polling()
+    try:
+        assert pricing_started.wait(10)
+        daemon.wait_for([("Claude A", 60.0), ("Codex", 60.0)])
+        assert daemon.snapshot()["value"] is None
+        prices.set()
+        with daemon.rebuilt:
+            assert daemon.rebuilt.wait_for(lambda: daemon.snapshot()["value"], 10)
+    finally:
+        prices.set()
+        daemon.stop()
+
+
+def test_a_failed_write_does_not_hide_later_readings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _Sources(monkeypatch, "A", "B")
+
+    def full_disk(path, snapshot):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(serve_module, "write_snapshot_atomic", full_disk)
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    with pytest.raises(OSError):
+        daemon.poll_usage_once()
+    assert len(daemon.snapshot()["subscriptions"]) == 3  # HTTP still serves them all
+
+
+def test_polls_that_publish_together_write_one_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Two writes at once can leave the older snapshot in hud.json."""
+    path = tmp_path / "hud.json"
+    daemon = HudDaemon(cache_path=path)
+    writing, release, second = threading.Event(), threading.Event(), threading.Event()
+    active, most = 0, 0
+    real_write = serve_module.write_snapshot_atomic
+
+    def slow_write(target, snapshot):
+        nonlocal active, most
+        active += 1
+        most = max(most, active)
+        writing.set()
+        assert release.wait(10)
+        real_write(target, snapshot)
+        active -= 1
+
+    def publish_second():
+        daemon._setup = {"n": 2}
+        second.set()
+        daemon._rebuild()
+
+    monkeypatch.setattr(serve_module, "write_snapshot_atomic", slow_write)
+    daemon._setup = {"n": 1}
+    first = _in_thread(daemon._rebuild)
+    assert writing.wait(10)
+    other = _in_thread(publish_second)
+    assert second.wait(10)
+    other.join(0.05)  # room for a second write to start, if nothing stops it
+    release.set()
+    first.join(10)
+    other.join(10)
+    assert most == 1
+    assert json.loads(path.read_text())["setup"] == {"n": 2}
+
+
 # ---------------------------------------------------------------- http
 
 
 @pytest.fixture
 def running_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.setattr(serve_module, "collect_usage", lambda profiles=None: (_fake_usages(), _now()))
+    monkeypatch.setattr(serve_module, "collect_usage", lambda profiles=None, on_reading=None: (_fake_usages(), _now()))
     monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
     monkeypatch.setattr(serve_module, "running_agents", lambda: _fake_agents())
     monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)

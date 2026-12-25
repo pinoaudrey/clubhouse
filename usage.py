@@ -19,15 +19,19 @@ import getpass
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
+from queue import Empty, SimpleQueue
 
 from collectors import _parse_ts
 from subscriptions import ClaudeProfile, claude_profiles
@@ -264,7 +268,7 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
     which means the account genuinely needs `claude auth login`."""
     if not creds.refresh_token:
         return None
-    payload = _post_json(CLAUDE_OAUTH_TOKEN_URL, {
+    payload = _post_refresh(CLAUDE_OAUTH_TOKEN_URL, {
         "grant_type": "refresh_token",
         "refresh_token": creds.refresh_token,
         "client_id": CLAUDE_OAUTH_CLIENT_ID,
@@ -288,7 +292,7 @@ def _refresh_claude_token(creds: ClaudeCredentials) -> ClaudeCredentials | None:
         oauth["scopes"] = payload["scope"].split()
 
     refreshed = replace(creds, oauth=oauth)
-    if not _persist_credentials(refreshed):
+    if not _save_credentials(refreshed):
         # Non-fatal for this read, but the next process start would fall back to
         # the stale entry, so say so rather than failing silently.
         print("agenthud: refreshed a Claude token but could not write it back", file=sys.stderr)
@@ -336,6 +340,46 @@ def _parse_claude_usage(payload: dict) -> list[UsageWindow]:
     if not windows and isinstance(spend, dict) and spend.get("percent") is not None:
         windows.append(UsageWindow(label="spend", pct=float(spend["percent"])))
     return windows
+
+
+# One Keychain call at a time, so a locked Keychain asks for one unlock after
+# another. Reentrant, because a save can read the entry again.
+_keychain_lock = threading.RLock()
+# The token service takes each refresh token once. Two trees can hold copies of
+# one login, so in one poll the second tree gets the reply that the first one got.
+# Per refresh token: a lock, then that reply. None when no poll runs.
+_poll_refreshes: dict[str, tuple[threading.Lock, list[dict]]] | None = None
+
+
+def _in_turn(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _keychain_lock:  # the call's own timeout starts after this wait
+            return fn(*args, **kwargs)
+    return call
+
+
+_keychain_claude_credentials = _in_turn(_keychain_claude_credentials)
+
+
+def _save_credentials(creds: ClaudeCredentials) -> bool:
+    if creds.file_path is not None:
+        return _persist_credentials(creds)
+    with _keychain_lock:
+        return _persist_credentials(creds)
+
+
+def _post_refresh(url: str, body: dict) -> dict | None:
+    if _poll_refreshes is None:
+        return _post_json(url, body)
+    lock, replies = _poll_refreshes.setdefault(body["refresh_token"], (threading.Lock(), []))
+    with lock:
+        if replies:
+            return replies[0]
+        reply = _post_json(url, body)
+        if isinstance(reply, dict) and reply.get("access_token"):
+            replies.append(reply)
+        return reply
 
 
 class RateLimited(Exception):
@@ -653,8 +697,67 @@ def fetch_opencode_usage(db_path: Path | None = None) -> ToolUsage:
 # ---------------------------------------------------------------- combined
 
 
+MAX_READERS = 16
+
+
 def collect_usage(
-    profiles: list[ClaudeProfile] | None = None, force: bool = False
+    profiles: list[ClaudeProfile] | None = None, force: bool = False, on_reading=None
 ) -> tuple[list[ToolUsage], datetime]:
-    usages = [*fetch_claude_usages(profiles, force=force), fetch_codex_usage(), fetch_opencode_usage()]
-    return usages, datetime.now(timezone.utc)
+    """Every reading, in a stable order: the Claude trees as given, codex, opencode.
+
+    The sources are read in parallel, so a slow one delays only itself.
+    `on_reading(usage, fetched_at)` runs in the calling thread as each one
+    answers. `fetched_at` is one time for the whole call, so the pace of the
+    other cards does not move with each answer.
+
+    One reader takes the trees of one organization in sequence, and the trees
+    that reach one credentials file, whatever organization each names. Trees with
+    their login in a file go first, so they never wait for a Keychain prompt."""
+    profiles = claude_profiles() if profiles is None else profiles
+    fetched_at = datetime.now(timezone.utc)
+    global _poll_refreshes
+    _poll_refreshes = {}
+    by_org: dict[str | int, list] = {}
+    org_of_file: dict[str, str | int] = {}
+    # os.path, not Path: these do not raise for a folder that cannot be opened,
+    # which must cost its own card only.
+    files = [os.path.realpath(profile.config_dir / ".credentials.json") for profile in profiles]
+    for i, profile in sorted(enumerate(profiles), key=lambda item: not os.path.isfile(files[item[0]])):
+        org = org_of_file.setdefault(files[i], profile.org.uuid if profile.org else i)
+        by_org.setdefault(org, []).append(
+            (i, lambda p=profile: fetch_claude_usages([p], force=force)[0]))
+    local = [(len(profiles), fetch_codex_usage), (len(profiles) + 1, fetch_opencode_usage)]
+    todo: SimpleQueue = SimpleQueue()
+    done: SimpleQueue = SimpleQueue()
+    for group in (local, *by_org.values()):
+        todo.put(group)
+
+    def reader() -> None:
+        while True:
+            try:
+                group = todo.get_nowait()
+            except Empty:
+                return
+            for i, fetch in group:
+                try:
+                    done.put((i, fetch(), None))
+                except Exception as exc:
+                    done.put((i, None, exc))
+
+    # Plain daemon threads: an executor would hold up exit until a dead host times out.
+    for _ in range(min(len(by_org) + 1, MAX_READERS)):
+        threading.Thread(target=reader, daemon=True).start()
+    usages: list = [None] * (len(profiles) + 2)
+    failure = None
+    for _ in usages:
+        i, usages[i], exc = done.get()
+        if on_reading and exc is None:
+            try:
+                on_reading(usages[i], fetched_at)
+            except Exception as err:  # a full disk, say
+                exc = err
+        failure = failure or exc
+    _poll_refreshes = None
+    if failure:  # raised last, so one failure does not hide the other sources
+        raise failure
+    return usages, fetched_at
