@@ -16,13 +16,14 @@ Sources (all read-only, all degrade to a neutral status rather than raising):
 
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import chain, islice
 from pathlib import Path
 
 from models import clean_title
@@ -199,17 +200,103 @@ def codex_status_for_file(path: str | Path) -> LiveStatus:
     return LiveStatus(state="idle" if last_activity else "unknown", tokens=tokens)
 
 
-def codex_activity(root: str | Path | None = None) -> LiveStatus | None:
-    """LiveStatus for the newest codex rollout (tokens + last action), or None."""
-    base = Path(root) if root else Path.home() / ".codex" / "sessions"
-    files = sorted(
-        glob.glob(str(base / "**" / "rollout-*.jsonl"), recursive=True),
-        key=os.path.getmtime,
-        reverse=True,
-    )
-    if not files:
-        return None
-    return codex_status_for_file(files[0])
+# Rollouts are never cleaned up, so a long-time user has thousands. The full tree
+# is swept this often; polls in between look only where the newest is likely.
+_CODEX_SWEEP_SECONDS = 30.0
+_CODEX_HOT_FILES = 32
+_CODEX_HOT_DAYS = 2
+
+
+@dataclass
+class _CodexScan:
+    root: str
+    pids: frozenset
+    settles: float  # monotonic; every poll sweeps until then
+    swept: float  # monotonic
+    hot: list[tuple[int, str]]  # (mtime_ns, rollout), newest first
+
+
+_codex_scan: _CodexScan | None = None
+
+
+def _rollouts_in(folder: str, names: list[str]) -> list[str]:
+    return [os.path.join(folder, name) for name in names
+            if name.startswith("rollout-") and name.endswith(".jsonl")]
+
+
+def _all_rollouts(root: str):
+    for folder, subfolders, names in os.walk(root, followlinks=True):
+        subfolders[:] = [name for name in subfolders if not name.startswith(".")]
+        yield from _rollouts_in(folder, names)
+
+
+def _listdir(folder: str) -> list[str]:
+    try:
+        return sorted(os.listdir(folder), reverse=True)
+    except OSError:
+        return []
+
+
+def _day_folders(root: str):
+    """The YYYY/MM/DD folders under `root`, newest first."""
+    def dated(folder):
+        return (os.path.join(folder, name) for name in _listdir(folder) if name.isdigit())
+    return (day for year in dated(root) for month in dated(year) for day in dated(month))
+
+
+def _newest_first(paths) -> list[tuple[int, str]]:
+    """(mtime_ns, path) of the most recently written of `paths`, without any
+    that have vanished."""
+    found = []
+    for path in set(paths):
+        try:
+            found.append((os.stat(path).st_mtime_ns, path))
+        except OSError:
+            continue
+    return sorted(found, reverse=True)[:_CODEX_HOT_FILES]
+
+
+def _codex_prompted_since(root: str, mtime_ns: int) -> bool:
+    """Whether the person has just sent a prompt that no rollout up to `mtime_ns`
+    holds. Codex appends each prompt typed in its TUI to history.jsonl, next to
+    the sessions folder, and then writes the turn to the session's rollout."""
+    try:
+        prompted = os.stat(os.path.join(os.path.dirname(root), "history.jsonl")).st_mtime_ns
+    except OSError:
+        return False
+    # Not every entry starts a turn, so stop expecting one after a while.
+    return prompted > mtime_ns and abs(time.time() - prompted / 1e9) < _CODEX_SWEEP_SECONDS
+
+
+def codex_activity(root: str | Path | None = None, pids=()) -> LiveStatus | None:
+    """LiveStatus for the newest codex rollout (tokens + last action), or None.
+
+    `pids` are the running codex processes. An old rollout that is written to
+    again can go unnoticed for up to `_CODEX_SWEEP_SECONDS`, unless a process
+    just started or a prompt was just typed: then every poll sweeps."""
+    global _codex_scan
+    base = str(root or Path.home() / ".codex" / "sessions")
+    pids = frozenset(pids)
+    now = time.monotonic()
+    last = _codex_scan if _codex_scan and _codex_scan.root == base else None
+    # `codex resume` writes to the old rollout some time after the process starts.
+    settles = last.settles if last and pids <= last.pids else now + _CODEX_SWEEP_SECONDS
+    hot: list[tuple[int, str]] = []
+    if last and now >= settles and now - last.swept < _CODEX_SWEEP_SECONDS:
+        days = list(islice(_day_folders(base), _CODEX_HOT_DAYS))
+        if days:  # any other layout gives no hint where a new file goes, so sweep it
+            # A rollout's name starts with its creation time, so the last names are the newest.
+            recent = (_rollouts_in(day, _listdir(day))[:_CODEX_HOT_FILES] for day in days)
+            hot = _newest_first(chain((path for _, path in last.hot), *recent))
+            if hot and _codex_prompted_since(base, hot[0][0]):
+                hot = []
+    if hot:
+        swept = last.swept
+    else:
+        swept = now
+        hot = _newest_first(_all_rollouts(base))
+    _codex_scan = _CodexScan(base, pids, settles, swept, hot)
+    return codex_status_for_file(hot[0][1]) if hot else None
 
 
 # ---------------------------------------------------------------- opencode
@@ -266,7 +353,8 @@ def enrich(agents, codex_root=None, opencode_db=None):
     for agent in agents:
         if agent.tool == "codex":
             if codex is ...:
-                codex = codex_activity(codex_root)
+                codex = codex_activity(
+                    codex_root, pids=[a.pid for a in agents if a.tool == "codex"])
             status = codex
         elif agent.tool == "opencode":
             if opencode is ...:

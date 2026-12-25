@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-import sys
+import shutil
 import sqlite3
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -138,6 +141,156 @@ def test_codex_activity_working_then_idle(tmp_path: Path):
 def test_codex_activity_none_when_empty(tmp_path: Path):
     from activity import codex_activity
     assert codex_activity(tmp_path / "nope") is None
+
+
+def _rollout(root: Path, day: str, name: str, tokens: int, mtime: float) -> Path:
+    path = root / day / f"rollout-{name}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_jsonl(path, [
+        {"type": "event_msg",
+         "payload": {"type": "token_count", "info": {"total_token_usage": {"total_tokens": tokens}}}},
+    ])
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+@pytest.fixture
+def codex_poll(tmp_path: Path, monkeypatch):
+    """poll(at, pids) -> tokens of the rollout codex_activity picks at that
+    second, over 100 rollouts, ten a day, numbered oldest to newest. Pid 1 has
+    been running for a while and the last sweep was at second 0."""
+    import activity
+
+    root = tmp_path / "sessions"
+    for i in range(100):
+        _rollout(root, f"2026/07/{1 + i // 10:02d}", f"{i:03d}", i, 1000 + i)
+    clock = [0.0]
+    monkeypatch.setattr(activity, "_codex_scan", None)
+    monkeypatch.setattr(activity.time, "monotonic", lambda: clock[0])
+
+    def poll(at: float, pids=(1,), root=root):
+        clock[0] = at
+        status = activity.codex_activity(root, pids)
+        return status and status.tokens
+
+    poll.root = root
+    assert poll(-30) == 99
+    assert poll(0) == 99
+    return poll
+
+
+@pytest.mark.parametrize("day", ["2026/07/10", "2026/07/11", "2026/08/01", "2027/01/01"])
+def test_codex_activity_finds_a_new_rollout_between_sweeps(codex_poll, day):
+    _rollout(codex_poll.root, day, "new", 500, 2000)
+    assert codex_poll(2) == 500
+
+
+def test_codex_activity_finds_a_resumed_old_rollout_at_the_next_sweep(codex_poll):
+    _rollout(codex_poll.root, "2026/07/01", "000", 500, 2000)
+    assert codex_poll(2) == 99  # the documented gap
+    assert codex_poll(29, pids=()) == 99  # a process that ends writes nothing new
+    assert codex_poll(30) == 500
+    _rollout(codex_poll.root, "2026/07/01", "000", 501, 2001)
+    assert codex_poll(32, pids=(1,)) == 501  # followed at once from then on
+
+
+@pytest.mark.parametrize("written_after", [0, 2, 10, 28])
+def test_codex_activity_finds_a_rollout_resumed_after_its_process_started(codex_poll, written_after):
+    started = 4
+    assert codex_poll(started, pids=(1, 2)) == 99
+    for at in range(started + 2, started + written_after, 2):
+        assert codex_poll(at, pids=(1, 2)) == 99
+    _rollout(codex_poll.root, "2026/07/01", "000", 500, 2000)
+    assert codex_poll(started + written_after + 1, pids=(1, 2)) == 500
+
+
+def test_codex_activity_finds_a_rollout_resumed_inside_a_running_session(codex_poll):
+    history = codex_poll.root.parent / "history.jsonl"
+    history.write_text("{}\n")
+    assert codex_poll(2) == 99  # prompt typed, its turn not written yet
+    assert codex_poll(4) == 99
+    _rollout(codex_poll.root, "2026/07/01", "000", 500, time.time() + 1)
+    assert codex_poll(6) == 500
+
+
+def test_codex_activity_does_not_keep_sweeping_for_a_prompt(codex_poll, monkeypatch):
+    import activity
+
+    sweeps = []
+    real_sweep = activity._all_rollouts
+    monkeypatch.setattr(activity, "_all_rollouts", lambda root: sweeps.append(root) or real_sweep(root))
+    history = codex_poll.root.parent / "history.jsonl"
+    history.write_text("{}\n")
+
+    os.utime(history, (time.time() - 60, time.time() - 60))  # an old one with no turn
+    codex_poll(2)
+    assert not sweeps
+    os.utime(history)
+    codex_poll(4)
+    assert len(sweeps) == 1
+    _rollout(codex_poll.root, "2026/07/10", "099", 99, time.time() + 1)  # its turn has begun
+    codex_poll(6)
+    assert len(sweeps) == 1
+
+
+def test_enrich_sweeps_when_a_codex_process_starts(codex_poll):
+    from activity import enrich
+    from agents import RunningAgent
+
+    def tokens(*pids):
+        agents = [RunningAgent(tool="codex", pid=p, tty="t", elapsed="1m", cwd="/tmp") for p in pids]
+        return enrich(agents, codex_root=codex_poll.root)[0].tokens
+
+    _rollout(codex_poll.root, "2026/07/01", "000", 500, 2000)
+    assert tokens(1) == 99
+    assert tokens(2) == 500
+
+
+def test_codex_activity_survives_deletions(codex_poll):
+    (codex_poll.root / "2026/07/10/rollout-099.jsonl").unlink()
+    assert codex_poll(2) == 98
+    for day in range(4, 11):  # every rollout it was following
+        shutil.rmtree(codex_poll.root / f"2026/07/{day:02d}")
+    assert codex_poll(4) == 29
+    shutil.rmtree(codex_poll.root)
+    assert codex_poll(6) is None
+    _rollout(codex_poll.root, "2026/07/01", "back", 7, 1000)
+    assert codex_poll(8) == 7
+
+
+def test_codex_activity_skips_a_rollout_that_vanishes_during_the_sweep(codex_poll):
+    # a dangling link is listed but cannot be statted, like a file deleted in between
+    (codex_poll.root / "2026/07/10/rollout-gone.jsonl").symlink_to("nowhere")
+    assert codex_poll(2) == 99
+    assert codex_poll(30) == 99
+
+
+def test_codex_activity_keeps_roots_and_other_layouts_right(codex_poll, tmp_path: Path):
+    other = tmp_path / "other"
+    _rollout(other, ".", "a", 1, 10)
+    assert codex_poll(2, root=other) == 1
+    assert codex_poll(32, root=other) == 1
+    _rollout(other, "by-project/web", "b", 2, 20)
+    assert codex_poll(34, root=other) == 2  # no day folders: every poll sweeps
+    assert codex_poll(36) == 99
+
+
+def test_codex_activity_does_not_stat_every_rollout_between_sweeps(codex_poll, monkeypatch):
+    import activity
+
+    statted = []
+    real_stat = os.stat
+    monkeypatch.setattr(activity.os, "stat", lambda p, *a, **k: statted.append(str(p)) or real_stat(p, *a, **k))
+
+    def rollouts_statted():
+        return sum("rollout-" in p for p in statted)
+
+    codex_poll(2)
+    # the 32 it follows, which include the two newest days, and the one it reads
+    assert rollouts_statted() <= 33
+    statted.clear()
+    codex_poll(30)
+    assert rollouts_statted() >= 100
 
 
 def test_opencode_activity_generating(tmp_path: Path):
