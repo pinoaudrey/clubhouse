@@ -80,7 +80,7 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 | `agents` | array | Every running claude / codex / opencode session detected right now: terminal sessions, plus Claude Desktop app sessions. |
 | `value` | object or null | Dollar value delivered vs. subscription cost. `null` when the pricing collector is unavailable. |
 | `soonest_reset` | object or null | The single earliest-resetting window across all subscriptions, or `null` when no window reports a reset time. |
-| `setup` | object or null | Whether the shared agent setup in `~/.agents` is healthy, verbatim from `check-setup.sh --json`. `null` means the question could not be asked — **never that the setup is fine**. |
+| `setup` | object or null | Whether the shared agent setup in `~/.agents` is healthy, verbatim from `check-setup.sh --json`. `null` means the question could not be asked, or the first check after launch has not ended — **never that the setup is fine**. |
 | `swap` | object or null | claude-swap's account rotation state: the managed slots, which one holds the default profile's credential, and whether the auto-rotator is alive. `null` means cswap is absent or could not answer — the card omits the auto-rotation state from the ACCOUNTS rule, **never renders it as "rotation off"**. |
 | `decisions` | object or null | The decisions that wait for an answer on the local decision page, or what stops the page from giving them. `null` only before the first poll. |
 | `static` | object or null | The count of Static findings in the Pitch workspace (`~/pitch`), and the link that sends them to the Raya seat in a new Claude Code session. `null` means the question could not be asked, **never that there are no findings**. |
