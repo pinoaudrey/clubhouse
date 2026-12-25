@@ -19,6 +19,7 @@ import getpass
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import subprocess
 import sys
@@ -717,9 +718,11 @@ def collect_usage(
     global _poll_refreshes
     _poll_refreshes = {}
     by_org: dict[str | int, list] = {}
-    org_of_file: dict[Path, str | int] = {}
-    files = [(profile.config_dir / ".credentials.json").resolve() for profile in profiles]
-    for i, profile in sorted(enumerate(profiles), key=lambda item: not files[item[0]].is_file()):
+    org_of_file: dict[str, str | int] = {}
+    # os.path, not Path: these do not raise for a folder that cannot be opened,
+    # which must cost its own card only.
+    files = [os.path.realpath(profile.config_dir / ".credentials.json") for profile in profiles]
+    for i, profile in sorted(enumerate(profiles), key=lambda item: not os.path.isfile(files[item[0]])):
         org = org_of_file.setdefault(files[i], profile.org.uuid if profile.org else i)
         by_org.setdefault(org, []).append(
             (i, lambda p=profile: fetch_claude_usages([p], force=force)[0]))

@@ -4,6 +4,7 @@ profiles, the read cache, rate-limit backoff, and OAuth token refresh."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -917,6 +918,29 @@ def test_collect_usage_reads_trees_that_share_a_credentials_file_in_sequence(
     usage_module.collect_usage([
         ClaudeProfile(label=name, config_dir=tmp_path / name, org=ClaudeOrg(uuid=name)) for name in ("a", "b")])
     assert readers["a"] is readers["b"]
+
+
+def test_collect_usage_survives_a_config_folder_that_cannot_be_opened(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+    from usage import ClaudeProfile, ToolUsage
+
+    locked = tmp_path / "locked"
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):  # chmod would not stop a test that runs as root
+        if str(path).startswith(str(locked) + os.sep):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(usage_module, "fetch_claude_usage_for",
+                        lambda p, force=False: ToolUsage(tool="claude", plan=p.label))
+    monkeypatch.setattr(usage_module, "fetch_codex_usage", lambda: ToolUsage(tool="codex"))
+    monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: ToolUsage(tool="opencode"))
+    usages, _ = usage_module.collect_usage([
+        ClaudeProfile(label="locked", config_dir=locked), ClaudeProfile(label="ok", config_dir=tmp_path)])
+    assert [u.plan for u in usages[:2]] == ["locked", "ok"]
 
 
 def test_collect_usage_reports_the_other_sources_before_it_raises(monkeypatch: pytest.MonkeyPatch):
