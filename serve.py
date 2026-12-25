@@ -39,7 +39,7 @@ from usage import collect_usage
 # Setup health shells out to check-setup.sh, which starts hundreds of processes
 # and takes tens of seconds, so a clean setup is checked every 10 minutes: drift
 # arrives at the speed of a person editing a config file. While the check finds
-# something, or cannot answer, it runs every minute, so a fix shows soon.
+# a problem, or cannot answer, it runs every minute, so a fix shows soon.
 # Swap state polls faster than setup because a cswap
 # switch lands in running sessions within ~30 seconds, and the card claiming the
 # wrong account is active is the exact confusion the block exists to remove;
