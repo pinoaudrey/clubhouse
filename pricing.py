@@ -16,13 +16,14 @@ Three layers:
   2. Log scanners that read the same local session files the rest of agenthud reads
      (Claude projects/*.jsonl, Codex sessions/rollout-*.jsonl) and turn token
      buckets into dollars. Results are cached per file by mtime+size, so only
-     changed files are re-read.
+     changed files are read, and only from where the last scan stopped.
   3. collect_value(), which rolls the priced records up into today / this-month
      totals per subscription and against the configured monthly cost.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import urllib.error
@@ -259,27 +260,68 @@ def _aggregate_rows(by_key: dict[tuple[str, str], _Buckets]) -> list:
     ]
 
 
+def _known_rows(known: _ParsedFile | None) -> dict[tuple[str, str], _Buckets]:
+    return {(date, model): _Buckets(*counts) for date, model, *counts in (known or {}).get("rows", [])}
+
+
+# The logs are append-only, so a file that grew is read from where the last scan
+# stopped. A parsed file keeps that point under "resume": the offset, and a hash
+# of the bytes just before it, which catches a file that was rewritten. An edit of
+# an earlier line in a file that also grew is not caught.
+_RESUME_CHECK_BYTES = 256
+
+
+def _bytes_before(fh, offset: int) -> str:
+    start = max(0, offset - _RESUME_CHECK_BYTES)
+    fh.seek(start)
+    return hashlib.sha256(fh.read(offset - start)).hexdigest()
+
+
+def _resume_point(fh, last_line: bytes) -> dict | None:
+    """Where the next scan of a fully read file starts. None after a line that is
+    still being written, so that the next scan reads the whole file again and
+    counts that line once."""
+    if not last_line.endswith(b"\n"):
+        return None
+    offset = fh.tell()
+    return {"offset": offset, "check": _bytes_before(fh, offset)}
+
+
+def _only_grew(path: Path, size: int, entry: dict) -> bool:
+    resume = entry["parsed"].get("resume")
+    if not resume or size <= entry["size"]:
+        return False
+    try:
+        with path.open("rb") as fh:
+            return _bytes_before(fh, resume["offset"]) == resume["check"]
+    except OSError:
+        return False
+
+
 # ---------------------------------------------------------------- claude scanner
 
-_CLAUDE_NEEDLES = ('"usage"', '"costUSD"')
+_CLAUDE_NEEDLES = (b'"usage"', b'"costUSD"')
 
 
-def _parse_claude_file(path: Path) -> _ParsedFile:
+def _parse_claude_file(path: Path, known: _ParsedFile | None = None) -> _ParsedFile:
     """Aggregate one Claude transcript's assistant token usage by (date, model).
 
     Claude's usage buckets are already disjoint (input/output/cache_creation/
     cache_read never overlap), so they map straight onto _Buckets. A line that
     carries an explicit costUSD is trusted over the token math for that line.
+    `known` is an earlier result for the same file, to continue from.
     """
-    rows: dict[tuple[str, str], _Buckets] = {}
-    costs: dict[str, float] = {}
+    rows = _known_rows(known)
+    costs: dict[str, float] = dict((known or {}).get("costs", []))
+    line = b"\n"
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
+        with path.open("rb") as fh:
+            fh.seek(known["resume"]["offset"] if known else 0)
             for line in fh:
                 if not any(needle in line for needle in _CLAUDE_NEEDLES):
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(line.decode("utf-8", "replace"))
                 except ValueError:
                     continue
                 if obj.get("type") != "assistant":
@@ -305,9 +347,10 @@ def _parse_claude_file(path: Path) -> _ParsedFile:
                     cache_read=int(usage.get("cache_read_input_tokens") or 0),
                 )
                 rows.setdefault((date, model), _Buckets()).add(bucket)
+            resume = _resume_point(fh, line)
     except OSError:
         return {"rows": [], "costs": []}
-    return {"rows": _aggregate_rows(rows), "costs": [[d, c] for d, c in costs.items()]}
+    return {"rows": _aggregate_rows(rows), "costs": [[d, c] for d, c in costs.items()], "resume": resume}
 
 
 def _claude_account_dirs(home: Path | None = None) -> list[tuple[str, list[Path]]]:
@@ -330,10 +373,10 @@ def _claude_account_dirs(home: Path | None = None) -> list[tuple[str, list[Path]
 
 # ---------------------------------------------------------------- codex scanner
 
-_CODEX_NEEDLES = ("token_count", "session_meta", "turn_context")
+_CODEX_NEEDLES = (b"token_count", b"session_meta", b"turn_context")
 
 
-def _parse_codex_file(path: Path) -> _ParsedFile:
+def _parse_codex_file(path: Path, known: _ParsedFile | None = None) -> _ParsedFile:
     """Aggregate one Codex rollout's per-turn token usage by (date, model).
 
     Codex writes a cumulative `total_token_usage` that balloons because cache
@@ -348,16 +391,20 @@ def _parse_codex_file(path: Path) -> _ParsedFile:
     collector does, so their tokens aren't double-counted. Resumed user sessions
     live in separate files whose turns are time-disjoint, so summing all of a
     session's user files never double-counts.
+
+    `known` is an earlier result for the same file, to continue from.
     """
-    rows: dict[tuple[str, str], _Buckets] = {}
-    current_model = ""
+    rows = _known_rows(known)
+    current_model = (known or {}).get("model", "")
+    line = b"\n"
     try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
+        with path.open("rb") as fh:
+            fh.seek(known["resume"]["offset"] if known else 0)
             for line in fh:
                 if not any(needle in line for needle in _CODEX_NEEDLES):
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(line.decode("utf-8", "replace"))
                 except ValueError:
                     continue
                 payload = obj.get("payload")
@@ -391,9 +438,10 @@ def _parse_codex_file(path: Path) -> _ParsedFile:
                 )
                 model = current_model or DEFAULT_CODEX_MODEL
                 rows.setdefault((date, model), _Buckets()).add(bucket)
+            resume = _resume_point(fh, line)
     except OSError:
         return {"rows": [], "costs": []}
-    return {"rows": _aggregate_rows(rows), "costs": []}
+    return {"rows": _aggregate_rows(rows), "costs": [], "model": current_model, "resume": resume}
 
 
 def _codex_session_dirs(home: Path | None = None) -> list[Path]:
@@ -411,11 +459,12 @@ def _codex_session_dirs(home: Path | None = None) -> list[Path]:
 
 
 def _parse_with_cache(files: list[Path], parse_fn, cache: dict) -> list[_ParsedFile]:
-    """Parse each file, reusing the cached result when mtime+size are unchanged.
+    """Parse each file, reusing the cached result when mtime+size are unchanged,
+    and reading only the new lines of a file that grew.
 
     Mirrors collectors._parse_files but stores our priced-token rows instead of a
     Session, and stays single-threaded: the newest Codex rollouts run to hundreds
-    of MB, and the win here is skipping unchanged files entirely, not parallelism.
+    of MB, and the win here is skipping what was read before, not parallelism.
     """
     results: list[_ParsedFile] = []
     current: set[str] = set()
@@ -430,7 +479,8 @@ def _parse_with_cache(files: list[Path], parse_fn, cache: dict) -> list[_ParsedF
         if entry and entry.get("mtime") == stat.st_mtime and entry.get("size") == stat.st_size:
             results.append(entry["parsed"])
             continue
-        parsed = parse_fn(path)
+        known = entry["parsed"] if entry and _only_grew(path, stat.st_size, entry) else None
+        parsed = parse_fn(path, known)
         cache[key] = {"mtime": stat.st_mtime, "size": stat.st_size, "parsed": parsed}
         results.append(parsed)
     for key in [k for k in cache if k not in current]:  # forget files that vanished
