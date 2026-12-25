@@ -52,6 +52,19 @@ final class HUDStoreTests: XCTestCase {
         XCTAssertEqual(store.snapshot?.generatedAt, date)
     }
 
+    /// The menu bar redraws on `$snapshot` alone, and it hides a number that is
+    /// over ten minutes old, so it must get every minute.
+    func testAMinuteTheTickerReachedFirstStillPublishesTheSnapshot() {
+        let store = storeShowing(snapshot(generatedAt: start))
+        var snapshots = 0
+        subscription = store.$snapshot.dropFirst().sink { _ in snapshots += 1 }
+        store.tick(at: start.addingTimeInterval(60))
+        XCTAssertEqual(snapshots, 0)
+        let date = start.addingTimeInterval(61)
+        store.apply(snapshot(generatedAt: date), at: date)
+        XCTAssertEqual(snapshots, 1)
+    }
+
     func testLosingAndRegainingTheSnapshotPublishes() {
         let store = storeShowing(snapshot(generatedAt: start))
         store.apply(nil, at: start.addingTimeInterval(2))

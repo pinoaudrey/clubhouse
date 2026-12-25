@@ -8,7 +8,7 @@ import SwiftUI
 ///
 /// Every publish rasterizes the menu-bar glance and redraws an open card, and
 /// most polls bring nothing new. So a poll publishes only when the content
-/// changed or the minute turned, which is as fine as any age or clock on screen.
+/// changed or the minute turned. An age under a minute then moves with the ticker.
 @MainActor
 public final class HUDStore: ObservableObject {
     @Published public private(set) var snapshot: HUDSnapshot?
@@ -21,6 +21,11 @@ public final class HUDStore: ObservableObject {
     /// is what `read_at` is for) while `isOffline` stays false. Only this says
     /// the daemon itself needs restarting.
     @Published public private(set) var isDaemonReachable: Bool = false
+
+    /// When `apply` last published. Not `now`: the ticker moves that too, and the
+    /// menu bar redraws on `snapshot` only, so a minute the ticker reached first
+    /// would leave an old number there with no sign of its age.
+    private var appliedAt = Date.distantPast
 
     private let endpoint = URL(string: "http://127.0.0.1:8737/v1/hud")!
     private let cacheURL: URL = FileManager.default
@@ -57,7 +62,7 @@ public final class HUDStore: ObservableObject {
         }
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                await MainActor.run { self?.now = Date() }
+                await MainActor.run { self?.tick() }
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -83,12 +88,17 @@ public final class HUDStore: ObservableObject {
         if isDaemonReachable != reachable { isDaemonReachable = reachable }
     }
 
+    func tick(at date: Date = Date()) {
+        now = date
+    }
+
     func apply(_ snap: HUDSnapshot?, at date: Date = Date()) {
         if isOffline != (snap == nil) { isOffline = snap == nil }
-        let minuteTurned = !Calendar.current.isDate(date, equalTo: now, toGranularity: .minute)
+        let minuteTurned = !Calendar.current.isDate(date, equalTo: appliedAt, toGranularity: .minute)
         guard minuteTurned || !HUDSnapshot.sameContent(snapshot, snap) else { return }
         snapshot = snap
         now = date
+        appliedAt = date
     }
 
     private func fetchFromDaemon() async -> HUDSnapshot? {
