@@ -908,6 +908,22 @@ def test_a_fresh_reading_replaces_only_its_own_carried_card(
     assert snap["soonest_reset"]["subscription_id"] == "codex"
 
 
+def test_a_carried_plan_does_not_stay_active_beside_a_fresh_active_one(tmp_path: Path):
+    """An account that changed while no daemon ran: the menu bar shows the first
+    active Claude plan, and that must not be the old one."""
+    path = tmp_path / "hud.json"
+    team = {**_last_run()["subscriptions"][0], "active": True}
+    path.write_text(json.dumps(_last_run(subscriptions=[team])))
+    daemon = HudDaemon(cache_path=path)
+    fresh = {"agents": [], "soonest_reset": None,
+             "subscriptions": [{"id": "codex", "provider": "codex", "active": True}]}
+    assert daemon._with_last_quota(fresh)["subscriptions"][0]["active"] is True  # Codex says nothing about Claude
+
+    fresh["subscriptions"].append({"id": "claude-max", "provider": "claude", "active": True})
+    active = {s["id"]: s["active"] for s in daemon._with_last_quota(fresh)["subscriptions"]}
+    assert active == {"claude-team": False, "codex": True, "claude-max": True}
+
+
 def test_carried_subscriptions_count_the_agents_running_now(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     tree = write_claude_tree(tmp_path, ".claude", org_uuid=TEAM_ORG, org_type="claude_team")

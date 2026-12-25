@@ -602,7 +602,10 @@ class HudDaemon:
         if not self._last_quota:
             return snapshot
         live = [agent["subscription_id"] for agent in snapshot["agents"]]
-        subs = {sub["id"]: {**sub, "active_agents": live.count(sub["id"])}
+        # One plan per provider is the one that pays, and a fresh answer names it.
+        paying = {sub["provider"] for sub in snapshot["subscriptions"] if sub["active"]}
+        subs = {sub["id"]: {**sub, "active_agents": live.count(sub["id"]),
+                            "active": bool(sub.get("active")) and sub.get("provider") not in paying}
                 for sub in self._last_quota["subscriptions"]}
         subs.update((sub["id"], sub) for sub in snapshot["subscriptions"])
         return {**snapshot, "subscriptions": list(subs.values()),
