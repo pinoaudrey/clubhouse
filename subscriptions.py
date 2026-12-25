@@ -51,6 +51,20 @@ _CSWAP_ROOTS = (
     Path(".local/share/claude-swap"),
 )
 
+
+def cswap_store_mark(home: Path | None = None) -> tuple:
+    """Changes with every cswap switch. cswap replaces `sequence.json` last, so a
+    new mark also means that the rest of the switch is on disk."""
+    marks = []
+    for root in _CSWAP_ROOTS:
+        try:
+            st = ((home or Path.home()) / root / "sequence.json").stat()
+            marks.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            marks.append(None)
+    return tuple(marks)
+
+
 # organizationType -> the word that names the plan on the card.
 _PLAN_WORDS = {
     "claude_free": "Free",

@@ -793,6 +793,29 @@ def test_daemon_polls_swap_and_clears_it_on_a_failed_ask(
     assert daemon.snapshot()["swap"] is None
 
 
+def test_a_change_in_the_cswap_store_wakes_the_swap_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(serve_module, "running_agents", list)
+    store = tmp_path / ".claude-swap-backup"
+    store.mkdir()
+    (store / "sequence.json").write_text("{}")
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+
+    daemon.poll_activity_once()
+    daemon.poll_activity_once()
+    assert not daemon._swap_due.is_set()  # nothing moved since the first look
+
+    (store / "new").write_text("{}")  # cswap writes a temp file and renames it
+    (store / "new").replace(store / "sequence.json")
+    daemon.poll_activity_once()
+    assert daemon._swap_due.is_set()
+
+    daemon._swap_due.clear()
+    (store / "sequence.json").unlink()  # cswap was removed: the poll asks once more
+    daemon.poll_activity_once()
+    assert daemon._swap_due.is_set()
+
+
 def test_a_cswap_switch_wakes_the_usage_poll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Which tree belongs to which account is re-read on the usage poll. A
     switch must not leave the old account marked active until that poll."""

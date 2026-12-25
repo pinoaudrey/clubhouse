@@ -29,7 +29,7 @@ from agents import running_agents
 from decisions import collect_decisions
 from setup_health import collect_setup
 from static_debt import collect_static
-from subscriptions import ClaudeOrg, claude_profiles, slug, subscription_index
+from subscriptions import ClaudeOrg, claude_profiles, cswap_store_mark, slug, subscription_index
 from swap import collect_swap
 from usage import collect_usage
 
@@ -553,6 +553,8 @@ class HudDaemon:
         self._agents: list = []
         self._setup: dict | None = None
         self._swap: dict | None = None
+        self._swap_due = threading.Event()
+        self._store_mark: tuple | None = None
         self._static: dict | None = None
         self._decisions: dict | None = None
         self._snapshot = build_snapshot([], None, [], None, [], None)
@@ -590,7 +592,16 @@ class HudDaemon:
             self._profiles, self._value = profiles, value
         self._rebuild()
 
+    def _watch_cswap(self) -> None:
+        """Wake the swap poll when cswap has switched, so the card does not name
+        the old account until the next one. The first look only records."""
+        mark = cswap_store_mark()
+        previous, self._store_mark = self._store_mark, mark
+        if previous is not None and mark != previous:
+            self._swap_due.set()
+
     def poll_activity_once(self) -> None:
+        self._watch_cswap()
         agents = enrich(running_agents())
         with self._lock:
             self._agents = agents
@@ -646,7 +657,7 @@ class HudDaemon:
     def start_polling(self) -> None:
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
                                    (self.poll_setup_once, SETUP_POLL_SECONDS, None),
-                                   (self.poll_swap_once, SWAP_POLL_SECONDS, None),
+                                   (self.poll_swap_once, SWAP_POLL_SECONDS, self._swap_due),
                                    (self.poll_static_once, STATIC_POLL_SECONDS, None),
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),
                                    (self.poll_activity_once, ACTIVITY_POLL_SECONDS, None)):
@@ -656,6 +667,7 @@ class HudDaemon:
 
     def stop(self) -> None:
         self._stop.set()
+        self._swap_due.set()
         self._usage_due.set()
 
 
