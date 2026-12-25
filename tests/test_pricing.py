@@ -217,6 +217,82 @@ def test_codex_scanner_prices_last_token_usage_and_skips_subagents(monkeypatch: 
     assert codex_sub.today_usd == 890.0  # subagent tokens excluded
 
 
+def _claude_line(tokens: int, cost: float | None = None) -> dict:
+    line = {"type": "assistant", "timestamp": "2026-07-21T18:00:00+00:00",
+            "message": {"role": "assistant", "model": "claude-opus-4-8", "usage": {"input_tokens": tokens}}}
+    return line if cost is None else {**line, "costUSD": cost}
+
+
+def _codex_line(tokens: int) -> dict:
+    return {"type": "event_msg", "timestamp": "2026-07-21T18:00:00+00:00", "payload": {
+        "type": "token_count", "info": {"last_token_usage": {"input_tokens": tokens}}}}
+
+
+def _codex_model(model: str) -> dict:
+    return {"type": "turn_context", "payload": {"type": "turn_context", "model": model}}
+
+
+def _append(path: Path, text: str) -> None:
+    with path.open("a") as fh:
+        fh.write(text)
+
+
+def _jsonl(*lines: dict) -> str:
+    return "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines)
+
+
+@pytest.fixture
+def loaded(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every log line the scanners parse, in order."""
+    lines: list[str] = []
+    real = json.loads
+    monkeypatch.setattr(pricing.json, "loads", lambda text, *a, **kw: (lines.append(text), real(text, *a, **kw))[1])
+    return lines
+
+
+@pytest.mark.parametrize("parse, before, after", [
+    (pricing._parse_claude_file, [_claude_line(1), _claude_line(2, 0.1)], [_claude_line(4), _claude_line(8, 0.2)]),
+    # the model comes from a line that only the first scan reads
+    (pricing._parse_codex_file, [_codex_model("gpt-5.6-terra"), _codex_line(1)], [_codex_line(2)]),
+])
+def test_a_grown_log_is_read_from_where_the_last_scan_stopped(tmp_path: Path, loaded, parse, before, after):
+    log = tmp_path / "log.jsonl"
+    log.write_text(_jsonl(*before))
+    cache: dict = {}
+    pricing._parse_with_cache([log], parse, cache)
+    cache = json.loads(json.dumps(cache))  # the cache lives on disk between scans
+    loaded.clear()
+
+    _append(log, _jsonl(*after))
+    [grown] = pricing._parse_with_cache([log], parse, cache)
+    assert len(loaded) == len(after)
+    assert grown == parse(log)  # the same answer as a scan of the whole file
+
+
+def test_a_half_written_line_is_counted_once(tmp_path: Path):
+    log = tmp_path / "log.jsonl"
+    whole = json.dumps(_claude_line(4))
+    cache: dict = {}
+    seen = []
+    for chunk in (_jsonl(_claude_line(1)), whole[:40], whole[40:], "\n", _jsonl(_claude_line(8))):
+        _append(log, chunk)
+        [parsed] = pricing._parse_with_cache([log], pricing._parse_claude_file, cache)
+        seen.append(parsed["rows"][0][2])
+    assert seen == [1, 1, 5, 5, 13]
+
+
+@pytest.mark.parametrize("lines", [1, 20])
+def test_a_rewritten_log_is_read_from_the_start(tmp_path: Path, lines: int):
+    """A rewrite in place can leave the file shorter or longer."""
+    log = tmp_path / "log.jsonl"
+    log.write_text(_jsonl(*[_claude_line(100)] * 5))
+    cache: dict = {}
+    pricing._parse_with_cache([log], pricing._parse_claude_file, cache)
+    log.write_text(_jsonl(*[_claude_line(3)] * lines))
+    [parsed] = pricing._parse_with_cache([log], pricing._parse_claude_file, cache)
+    assert parsed["rows"][0][2] == 3 * lines
+
+
 def test_today_and_month_boundary_attribution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A turn on the last day of the previous month is neither today nor this month."""
     monkeypatch.setattr(pricing, "load_price_table", lambda **kw: _TEST_TABLE)
