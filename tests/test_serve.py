@@ -4,6 +4,8 @@ propagation, value fallback, and the HTTP endpoints."""
 from __future__ import annotations
 
 import json
+import os
+import socket
 import sys
 import threading
 import urllib.error
@@ -666,6 +668,348 @@ def test_a_failed_setup_poll_clears_the_block_rather_than_keeping_the_last_good_
     assert daemon.snapshot()["setup"] == good
     daemon.poll_setup_once()
     assert daemon.snapshot()["setup"] is None
+
+
+# ---------------------------------------------------------------- launch
+
+
+def _last_run(**kw) -> dict:
+    """What the previous daemon left in hud.json: one subscription, and answers
+    that must not come back."""
+    sub = {"id": "claude-team", "provider": "claude", "label": "Claude Team", "windows": [],
+           "read_at": "2026-12-24T00:00:00+00:00", "active_agents": 7}
+    return {"version": 6, "generated_at": "2026-12-24T00:00:00+00:00", "subscriptions": [sub],
+            "agents": [{"pid": 99}], "value": {"today_usd": 3.0},
+            "soonest_reset": {"subscription_id": "claude-team"},
+            "setup": {"problems": 0}, "swap": {"accounts": []}, "static": {"count": 0},
+            "decisions": {"count": 0}, **kw}
+
+
+@pytest.fixture
+def launch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """serve() on a free port, with the usage poll blocked until `release` is
+    set. `polls` names every collector that ran."""
+    cache = tmp_path / "hud.json"
+    ctx = SimpleNamespace(cache=cache, release=threading.Event(), usage_started=threading.Event(),
+                          agents_built=threading.Event(), primed=threading.Event(),
+                          polls=[], daemon=None, server=None,
+                          thread=None)
+
+    def usage(profiles=None, **_):
+        ctx.polls.append("usage")
+        ctx.usage_started.set()
+        assert ctx.release.wait(10)
+        return _fake_usages(), _now()
+
+    def collector(name, result):
+        def collect(*args, **kw):
+            ctx.polls.append(name)
+            return result
+        return collect
+
+    class Daemon(HudDaemon):
+        def __init__(self):
+            super().__init__(cache_path=cache)
+            ctx.daemon = self
+
+        def _rebuild(self):
+            super()._rebuild()
+            if self._agents:
+                ctx.agents_built.set()
+
+        def start_polling(self):
+            super().start_polling()
+            ctx.primed.set()
+
+    def bind(host, port, daemon):
+        ctx.server = make_server(host, port, daemon)
+        return ctx.server
+
+    monkeypatch.setattr(serve_module, "HudDaemon", Daemon)
+    monkeypatch.setattr(serve_module, "make_server", bind)
+    monkeypatch.setattr(serve_module, "collect_usage", usage)
+    monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
+    monkeypatch.setattr(serve_module, "running_agents", collector("activity", _fake_agents()))
+    monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)
+    monkeypatch.setattr(serve_module, "_collect_value", lambda: {"today_usd": 1.0})
+    for name in ("setup", "swap", "static", "decisions"):
+        monkeypatch.setattr(serve_module, f"collect_{name}", collector(name, None))
+
+    def start():
+        ctx.thread = threading.Thread(target=serve_module.serve, args=("127.0.0.1", 0), daemon=True)
+        ctx.thread.start()
+        assert ctx.usage_started.wait(10)
+
+    def get(path="/v1/hud"):
+        url = f"http://127.0.0.1:{ctx.server.server_address[1]}{path}"
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return json.loads(resp.read().decode())
+
+    ctx.start, ctx.get = start, get
+    yield ctx
+    ctx.release.set()
+    if ctx.thread:
+        assert ctx.primed.wait(10)
+        ctx.daemon.stop()
+        ctx.server.shutdown()  # serve() returns once its server stops
+        ctx.thread.join(10)
+        assert not ctx.thread.is_alive()
+
+
+def test_the_server_answers_and_shows_agents_while_the_usage_poll_is_blocked(launch):
+    launch.start()
+    assert launch.get("/v1/health")["ok"] is True
+    assert launch.agents_built.wait(10)
+    snap = launch.get()
+    assert [a["pid"] for a in snap["agents"]] == [1, 2]
+    assert snap["subscriptions"] == []  # nothing on disk to carry over
+    assert not launch.release.is_set()
+
+
+def test_the_first_answer_already_holds_the_live_sessions(launch, monkeypatch: pytest.MonkeyPatch):
+    """The app notifies for each waiting session that its first snapshot lacks."""
+    first, bind = [], serve_module.make_server
+
+    def bind_and_ask(*args):
+        server = bind(*args)
+        ask = threading.Thread(target=lambda: first.append(launch.get()), daemon=True)
+        ask.start()  # the port is open, so this waits for the server to answer
+        launch.ask = ask
+        return server
+
+    monkeypatch.setattr(serve_module, "make_server", bind_and_ask)
+    launch.start()
+    launch.ask.join(10)
+    assert [a["pid"] for a in first[0]["agents"]] == [1, 2]
+
+
+def test_the_last_quota_shows_until_the_quota_polls_end(launch):
+    launch.cache.write_text(json.dumps(_last_run()))
+    launch.start()
+    assert launch.agents_built.wait(10)
+    snap = launch.get()
+    assert [s["id"] for s in snap["subscriptions"]] == ["claude-team"]
+    assert snap["subscriptions"][0]["read_at"] == "2026-12-24T00:00:00+00:00"
+    assert snap["value"] is None  # it has no age of its own
+    assert snap["soonest_reset"] == {"subscription_id": "claude-team"}
+    assert [a["pid"] for a in snap["agents"]] == [1, 2]
+    assert [snap[k] for k in ("setup", "swap", "static")] == [None] * 3
+
+    launch.release.set()
+    assert launch.primed.wait(10)
+    snap = launch.get()
+    assert [s["provider"] for s in snap["subscriptions"]] == ["claude", "codex"]
+
+
+@pytest.mark.parametrize("slow", ["setup", "static"])
+def test_an_old_account_is_gone_before_the_slow_checks(
+        launch, monkeypatch: pytest.MonkeyPatch, slow: str):
+    """The menu bar shows the first active Claude plan, so a carried one must not
+    outlive the polls that say who is signed in."""
+    old = {**_last_run()["subscriptions"][0], "active": True}
+    launch.cache.write_text(json.dumps(_last_run(subscriptions=[old])))
+    in_check, finish = threading.Event(), threading.Event()
+
+    def slow_check():
+        in_check.set()
+        assert finish.wait(10)
+
+    monkeypatch.setattr(serve_module, f"collect_{slow}", slow_check)
+    launch.start()
+    launch.release.set()
+    try:
+        assert in_check.wait(10)
+        assert "claude-team" not in [s["id"] for s in launch.get()["subscriptions"]]
+    finally:
+        finish.set()
+
+
+def test_one_activity_poll_runs_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An older list must not land after a newer one."""
+    first_reads, second_waits, go = threading.Event(), threading.Event(), threading.Event()
+    old, new = _fake_agents()[:1], _fake_agents()
+    lists = [old, new]
+
+    def read():
+        agents = lists.pop(0)
+        if agents is old:
+            first_reads.set()
+            assert go.wait(10)
+        return agents
+
+    class Lock:
+        """The daemon's own lock, which also says when a poll has to wait."""
+        def __init__(self, lock): self.lock = lock
+
+        def __enter__(self):
+            if not self.lock.acquire(blocking=False):
+                second_waits.set()
+                self.lock.acquire()
+
+        def __exit__(self, *exc): self.lock.release()
+
+    monkeypatch.setattr(serve_module, "running_agents", read)
+    monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    daemon._activity_lock = Lock(daemon._activity_lock)
+    polls = [threading.Thread(target=daemon.poll_activity_once, daemon=True) for _ in range(2)]
+    polls[0].start()
+    assert first_reads.wait(10)
+    polls[1].start()
+    assert second_waits.wait(10)
+    assert lists == [new]  # the second poll has not read anything yet
+    go.set()
+    for poll in polls:
+        poll.join(10)
+    assert len(daemon.snapshot()["agents"]) == 2
+
+
+def test_a_cache_path_that_is_no_normal_file_is_not_read(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "hud.json"
+    path.write_text(json.dumps(_last_run()))
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"]
+    monkeypatch.setattr(serve_module, "_MAX_LAST_SNAPSHOT_BYTES", 10)
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
+    path.unlink()
+    os.mkfifo(path)  # a read would wait forever
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
+    path.unlink()
+    path.mkdir()
+    assert HudDaemon(cache_path=path).snapshot()["subscriptions"] == []
+
+
+def test_decisions_are_read_while_the_usage_poll_is_blocked(launch, monkeypatch: pytest.MonkeyPatch):
+    read = threading.Event()
+    monkeypatch.setattr(serve_module, "collect_decisions", lambda: read.set())
+    launch.start()
+    assert read.wait(10)
+    assert not launch.release.is_set()
+
+
+def test_a_fresh_reading_replaces_only_its_own_carried_card(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The usage poll can publish one account before the others answer."""
+    path = tmp_path / "hud.json"
+    team = _last_run()["subscriptions"][0]
+    path.write_text(json.dumps(_last_run(subscriptions=[{**team, "id": "codex"}, team])))
+    monkeypatch.setattr(serve_module, "running_agents", list)
+    daemon = HudDaemon(cache_path=path)
+    daemon._usages, daemon._fetched_at = [_codex_usage(windows=[])], _now()
+    daemon.poll_activity_once()
+    snap = daemon.snapshot()
+    assert [(s["id"], s["label"]) for s in snap["subscriptions"]] == [
+        ("codex", "Codex Max"), ("claude-team", "Claude Team")]
+    assert snap["soonest_reset"] == {"subscription_id": "claude-team"}
+
+    daemon._usages = [_codex_usage()]
+    daemon.poll_activity_once()
+    snap = daemon.snapshot()
+    assert snap["soonest_reset"]["subscription_id"] == "codex"
+
+
+def test_a_carried_plan_does_not_stay_active_beside_a_fresh_active_one(tmp_path: Path):
+    """An account that changed while no daemon ran: the menu bar shows the first
+    active Claude plan, and that must not be the old one."""
+    path = tmp_path / "hud.json"
+    team = {**_last_run()["subscriptions"][0], "active": True}
+    path.write_text(json.dumps(_last_run(subscriptions=[team])))
+    daemon = HudDaemon(cache_path=path)
+    fresh = {"agents": [], "soonest_reset": None,
+             "subscriptions": [{"id": "codex", "provider": "codex", "active": True}]}
+    assert daemon._with_last_quota(fresh)["subscriptions"][0]["active"] is True  # Codex says nothing about Claude
+
+    fresh["subscriptions"].append({"id": "claude-max", "provider": "claude", "active": True})
+    active = {s["id"]: s["active"] for s in daemon._with_last_quota(fresh)["subscriptions"]}
+    assert active == {"claude-team": False, "codex": True, "claude-max": True}
+
+
+def test_carried_subscriptions_count_the_agents_running_now(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tree = write_claude_tree(tmp_path, ".claude", org_uuid=TEAM_ORG, org_type="claude_team")
+    (tree / "sessions").mkdir(exist_ok=True)
+    (tree / "sessions" / "1.json").write_text("{}")
+    path = tmp_path / "hud.json"
+    path.write_text(json.dumps(_last_run()))
+    monkeypatch.setattr(serve_module, "claude_profiles", lambda: claude_profiles(tmp_path))
+    monkeypatch.setattr(serve_module, "running_agents", _fake_agents)
+    monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)
+    monkeypatch.setattr(serve_module, "collect_decisions", lambda: None)
+
+    daemon = HudDaemon(cache_path=path)
+    assert daemon.snapshot()["subscriptions"][0]["active_agents"] == 0
+    built = threading.Event()
+    rebuild = daemon._rebuild
+    monkeypatch.setattr(daemon, "_rebuild", lambda: (rebuild(), built.set()))
+    daemon.start_first_polling()
+    assert built.wait(10)
+    daemon.stop()
+    snap = daemon.snapshot()
+    assert snap["agents"][0]["subscription_id"] == "claude-team"
+    assert snap["subscriptions"][0]["active_agents"] == 1
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "{not json", "[]", b"\xff\xfe",
+    json.dumps(_last_run(version=5)),
+    json.dumps(_last_run(subscriptions=None)),
+    json.dumps(_last_run(subscriptions=[{"label": "no id"}])),
+    json.dumps(_last_run(soonest_reset=[])),
+])
+def test_an_unusable_cache_gives_the_empty_state(tmp_path: Path, text):
+    path = tmp_path / "hud.json"
+    if text is not None:
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    snap = HudDaemon(cache_path=path).snapshot()
+    assert (snap["subscriptions"], snap["value"], snap["soonest_reset"]) == ([], None, None)
+
+
+def test_a_second_daemon_stops_at_bind_before_any_poll(launch):
+    with socket.socket() as first:
+        first.bind(("127.0.0.1", 0))
+        first.listen()
+        with pytest.raises(OSError):
+            serve_module.serve("127.0.0.1", first.getsockname()[1])
+    assert launch.polls == [] and launch.daemon._threads == []
+    assert not launch.cache.exists()
+
+
+def test_the_first_loops_start_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    loops = []
+    monkeypatch.setattr(HudDaemon, "_loop", lambda self, fn, *args: loops.append(fn.__name__))
+    monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
+    daemon = HudDaemon(cache_path=tmp_path / "hud.json")
+    daemon.start_first_polling()
+    daemon.start_polling()
+    for thread in daemon._threads:
+        thread.join(10)
+    assert loops.count("poll_activity_once") == loops.count("poll_decisions_once") == 1
+    assert {"poll_usage_once", "poll_setup_once"} <= set(loops)
+
+
+def test_snapshot_writes_from_two_threads_use_separate_temp_files(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path, meet, errors = tmp_path / "hud.json", threading.Barrier(2, timeout=10), []
+    real_replace = serve_module.os.replace
+
+    def replace(src, dst):
+        meet.wait()  # both temp files are written before either is moved
+        real_replace(src, dst)
+
+    def write(n):
+        try:
+            write_snapshot_atomic(path, {"n": n})
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(serve_module.os, "replace", replace)
+    threads = [threading.Thread(target=write, args=(n,)) for n in (1, 2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert errors == []
+    assert json.loads(path.read_text())["n"] in (1, 2)
 
 
 # ---------------------------------------------------------------- decisions block

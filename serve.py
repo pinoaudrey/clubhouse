@@ -520,7 +520,7 @@ def write_snapshot_atomic(path: Path, snapshot: dict) -> None:
     temp file in the same directory, then os.replace onto the target. The temp
     file is always cleaned up, so a serialization error can't orphan a .tmp."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with open(tmp, "w") as fh:
             json.dump(snapshot, fh, indent=2)
@@ -538,6 +538,31 @@ def _comparable(snapshot: dict) -> dict:
 # ---------------------------------------------------------------- daemon
 
 
+_MAX_LAST_SNAPSHOT_BYTES = 5_000_000  # a normal one is well under 100 KB
+
+
+def _last_quota(path: Path) -> dict:
+    """The quota part of the snapshot the previous daemon left on disk, or {}
+    when there is none this version can use. Only the parts that say when they
+    were true: a value, setup, or swap answer from the last run is never brought
+    back."""
+    try:
+        # Read before the port opens, so nothing slow: no pipe, no runaway file.
+        if not path.is_file() or path.stat().st_size > _MAX_LAST_SNAPSHOT_BYTES:
+            return {}
+        old = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(old, dict) or old.get("version") != SCHEMA_VERSION:
+        return {}
+    subs, soonest = old.get("subscriptions"), old.get("soonest_reset")
+    if not (isinstance(subs, list) and subs
+            and all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in subs)
+            and isinstance(soonest, (dict, type(None)))):
+        return {}
+    return {"subscriptions": subs, "soonest_reset": soonest}
+
+
 class HudDaemon:
     """Holds the latest collector outputs, rebuilds the snapshot on each poll,
     and serves it. Thread-safe: pollers write components under a lock, readers
@@ -546,6 +571,7 @@ class HudDaemon:
     def __init__(self, cache_path: Path | None = None):
         self.cache_path = cache_path or _default_cache_path()
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._usages: list = []
         self._fetched_at: datetime | None = None
         self._profiles: list = []
@@ -555,7 +581,10 @@ class HudDaemon:
         self._swap: dict | None = None
         self._static: dict | None = None
         self._decisions: dict | None = None
-        self._snapshot = build_snapshot([], None, [], None, [], None)
+        self._activity_lock = threading.Lock()
+        self._started: set[str] = set()  # the loops that start_first_polling began
+        self._last_quota = _last_quota(self.cache_path)
+        self._snapshot = self._with_last_quota(build_snapshot([], None, [], None, [], None))
         self._last_comparable = _comparable(self._snapshot)
         self._stop = threading.Event()
         self._usage_due = threading.Event()
@@ -565,6 +594,23 @@ class HudDaemon:
         with self._lock:
             return self._snapshot
 
+    def _with_last_quota(self, snapshot: dict) -> dict:
+        """While the launch polls run, fill what has no fresh answer yet from the
+        previous daemon's quota. The app reads hud.json only while the port is
+        silent, so an empty answer here would blank a card that had numbers.
+        Each carried reading keeps its own read_at, so its age shows."""
+        if not self._last_quota:
+            return snapshot
+        live = [agent["subscription_id"] for agent in snapshot["agents"]]
+        # One plan per provider is the one that pays, and a fresh answer names it.
+        paying = {sub["provider"] for sub in snapshot["subscriptions"] if sub["active"]}
+        subs = {sub["id"]: {**sub, "active_agents": live.count(sub["id"]),
+                            "active": bool(sub.get("active")) and sub.get("provider") not in paying}
+                for sub in self._last_quota["subscriptions"]}
+        subs.update((sub["id"], sub) for sub in snapshot["subscriptions"])
+        return {**snapshot, "subscriptions": list(subs.values()),
+                "soonest_reset": snapshot["soonest_reset"] or self._last_quota["soonest_reset"]}
+
     def _rebuild(self) -> None:
         with self._lock:
             snapshot = build_snapshot(
@@ -572,12 +618,15 @@ class HudDaemon:
                 self._value, self._profiles, self._setup, self._swap, self._static,
                 self._decisions,
             )
-            self._snapshot = snapshot
+            self._snapshot = snapshot = self._with_last_quota(snapshot)
             comparable = _comparable(snapshot)
             changed = comparable != self._last_comparable
             self._last_comparable = comparable
         if changed:
-            write_snapshot_atomic(self.cache_path, snapshot)
+            # Several polls can publish at once. Each write takes the newest
+            # snapshot, so an older one never lands last.
+            with self._write_lock:
+                write_snapshot_atomic(self.cache_path, self.snapshot())
 
     def poll_usage_once(self) -> None:
         # One discovery, shared: reading the trees twice could hand build_snapshot
@@ -591,10 +640,13 @@ class HudDaemon:
         self._rebuild()
 
     def poll_activity_once(self) -> None:
-        agents = enrich(running_agents())
-        with self._lock:
-            self._agents = agents
-        self._rebuild()
+        # The launch poll and the loop can meet. One at a time, so an older list
+        # never lands last and the caches behind this see one thread.
+        with self._activity_lock:
+            agents = enrich(running_agents())
+            with self._lock:
+                self._agents = agents
+            self._rebuild()
 
     def poll_setup_once(self) -> None:
         # collect_setup returns None whenever the question could not be asked,
@@ -626,6 +678,10 @@ class HudDaemon:
         swap = collect_swap()
         with self._lock:
             previous, self._swap = self._swap, swap
+            # At launch the usage poll ended just before this one. What neither
+            # named is gone, such as a plan that was signed out since the last
+            # run, and must not stay on the card as the account that is paying.
+            self._last_quota = {}
         self._rebuild()
         if previous and swap and previous.get("active_slot") != swap.get("active_slot"):
             # Which tree belongs to which account is only re-read on the usage
@@ -643,7 +699,31 @@ class HudDaemon:
             if wake.wait(interval) and wake is not self._stop:
                 wake.clear()
 
+    def start_first_polling(self) -> None:
+        """Read the live sessions once, then start the loops that feed NEEDS YOU
+        ahead of the rest. start_polling skips them then."""
+        # Agents are matched to subscriptions through the trees, which otherwise
+        # only the usage poll reads, and it can be slow to answer.
+        try:
+            self._profiles = claude_profiles()
+        except Exception:  # the usage poll reads them again and reports it
+            pass
+        # Before the first answer: the app takes the first snapshot it gets as the
+        # sessions that already wait, and notifies for each one that comes later.
+        try:
+            self.poll_activity_once()
+        except Exception:  # the loop retries
+            pass
+        for fn, interval in ((self.poll_activity_once, ACTIVITY_POLL_SECONDS),
+                             (self.poll_decisions_once, DECISIONS_POLL_SECONDS)):
+            self._started.add(fn.__name__)
+            thread = threading.Thread(target=self._loop, args=(fn, interval), daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
     def start_polling(self) -> None:
+        with self._lock:
+            self._last_quota = {}  # in case the launch swap poll failed
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
                                    (self.poll_setup_once, SETUP_POLL_SECONDS, None),
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
@@ -651,6 +731,8 @@ class HudDaemon:
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),
                                    (self.poll_activity_once, ACTIVITY_POLL_SECONDS, None)):
             thread = threading.Thread(target=self._loop, args=(fn, interval, wake), daemon=True)
+            if fn.__name__ in self._started:
+                continue
             thread.start()
             self._threads.append(thread)
 
@@ -716,15 +798,23 @@ def _ensure_loopback(host: str) -> None:
 
 
 def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
-    """Run the HUD daemon: start the pollers, prime the snapshot once, and serve
-    it on the loopback interface until interrupted."""
+    """Run the HUD daemon: serve the snapshot on the loopback interface, prime it
+    once, and keep polling until interrupted."""
     _ensure_loopback(host)
     daemon = HudDaemon()
+    # Bind first, so a second daemon stops here before it polls anything. Then
+    # read the live sessions and answer, while the slow polls below still run.
+    server = make_server(host, port, daemon)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    daemon.start_first_polling()
+    server_thread.start()
+    print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
+
     # prime once so /v1/hud has data on the first request; a failing collector must
-    # (decisions is not primed here: its read can wait for a slow page, and its own
-    # thread polls it at once)
     # log and let startup continue rather than kill the daemon (the loop retries).
-    for prime in (daemon.poll_usage_once, daemon.poll_setup_once,
+    # Decisions and setup are not primed: each can take tens of seconds, which
+    # would hold back the server, and its own thread polls it at once.
+    for prime in (daemon.poll_usage_once,
                   daemon.poll_swap_once, daemon.poll_static_once,
                   daemon.poll_activity_once):
         try:
@@ -733,13 +823,10 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
             print(f"agenthud serve: initial poll failed ({exc}); will retry in the loop",
                   file=sys.stderr)
     daemon.start_polling()
-    server = make_server(host, port, daemon)
-    print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
     try:
-        server.serve_forever()
+        server_thread.join()
     except KeyboardInterrupt:
         pass
     finally:
         daemon.stop()
-        server.shutdown()
-        server.server_close()
+        server.server_close()  # the server thread ends with the process

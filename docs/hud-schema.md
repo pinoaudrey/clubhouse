@@ -54,6 +54,11 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 - Decisions poll every 30 seconds. The local decision page answers in
   milliseconds, and it sends its own notification for each new card, so the
   count can lag by half a minute.
+- At launch the server answers before the first polls end. Until the first usage
+  and swap polls end, each subscription and `soonest_reset` with no fresh answer
+  yet comes from the `hud.json` the last daemon left (same version only), and each
+  `read_at` says how old its reading is. `value`, `setup`, `swap`, `static`, and
+  `decisions` stay `null` until their own first poll.
 
 ## Top-level shape
 
