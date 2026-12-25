@@ -684,12 +684,19 @@ class HudDaemon:
                 wake.clear()
 
     def start_activity_polling(self) -> None:
-        """Start the activity loop ahead of the rest. start_polling skips it then."""
+        """Read the live sessions once, then start their loop ahead of the rest.
+        start_polling skips it then."""
         # Agents are matched to subscriptions through the trees, which otherwise
         # only the usage poll reads, and it can be slow to answer.
         try:
             self._profiles = claude_profiles()
         except Exception:  # the usage poll reads them again and reports it
+            pass
+        # Before the first answer: the app takes the first snapshot it gets as the
+        # sessions that already wait, and notifies for each one that comes later.
+        try:
+            self.poll_activity_once()
+        except Exception:  # the loop retries
             pass
         self._activity_started = True
         thread = threading.Thread(target=self._loop, daemon=True,
@@ -781,11 +788,11 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
     _ensure_loopback(host)
     daemon = HudDaemon()
     # Bind first, so a second daemon stops here before it polls anything. Then
-    # answer, and show the live sessions, while the slow polls below still run.
+    # read the live sessions and answer, while the slow polls below still run.
     server = make_server(host, port, daemon)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
     daemon.start_activity_polling()
+    server_thread.start()
     print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
 
     # prime once so /v1/hud has data on the first request; a failing collector must

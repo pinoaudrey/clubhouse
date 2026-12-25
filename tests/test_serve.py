@@ -765,6 +765,23 @@ def test_the_server_answers_and_shows_agents_while_the_usage_poll_is_blocked(lau
     assert not launch.release.is_set()
 
 
+def test_the_first_answer_already_holds_the_live_sessions(launch, monkeypatch: pytest.MonkeyPatch):
+    """The app notifies for each waiting session that its first snapshot lacks."""
+    first, bind = [], serve_module.make_server
+
+    def bind_and_ask(*args):
+        server = bind(*args)
+        ask = threading.Thread(target=lambda: first.append(launch.get()), daemon=True)
+        ask.start()  # the port is open, so this waits for the server to answer
+        launch.ask = ask
+        return server
+
+    monkeypatch.setattr(serve_module, "make_server", bind_and_ask)
+    launch.start()
+    launch.ask.join(10)
+    assert [a["pid"] for a in first[0]["agents"]] == [1, 2]
+
+
 def test_the_last_quota_shows_until_the_launch_polls_end(launch):
     launch.cache.write_text(json.dumps(_last_run()))
     launch.start()
