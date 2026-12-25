@@ -68,6 +68,8 @@ CLAUDE_USER_AGENT = "claude-code/2.0.0"
 # Refresh a little before the stated expiry: a token that dies in the next few
 # minutes is already useless to a poller that only wakes every three.
 TOKEN_REFRESH_SKEW_SECONDS = 300.0
+SECURITY_LINE_LIMIT = 4096  # MAX_LINE_LEN in Apple's SecurityTool, for `security -i`
+REFRESHED_LOGIN_HEADROOM = 256  # a renewed login can be a little longer than the old one
 
 
 @dataclass
@@ -136,6 +138,7 @@ class ClaudeCredentials:
     oauth: dict  # the whole claudeAiOauth object, kept intact for write-back
     keychain_service: str | None = None
     file_path: Path | None = None
+    store: dict = field(default_factory=dict)  # the entry around it, MCP sign-ins included
 
     @property
     def token(self) -> str:
@@ -168,14 +171,16 @@ def _profile_credentials(profile: ClaudeProfile) -> ClaudeCredentials | None:
     .credentials.json (Linux); on macOS fall back to the Keychain entry for
     this account (bare name for the default, hashed suffix otherwise)."""
     path = profile.config_dir / ".credentials.json"
-    oauth = (_read_json(path) or {}).get("claudeAiOauth") or {}
+    store = _read_json(path) or {}
+    oauth = store.get("claudeAiOauth") or {}
     if oauth.get("accessToken"):
-        return ClaudeCredentials(oauth=oauth, file_path=path)
+        return ClaudeCredentials(oauth=oauth, file_path=path, store=store)
     return _keychain_claude_credentials(_keychain_service(profile))
 
 
-def _keychain_claude_credentials(service: str = "Claude Code-credentials") -> ClaudeCredentials | None:
-    """Read a Claude Code Keychain entry, or None when it's missing or locked."""
+def _read_keychain_store(service: str) -> dict | None:
+    """The whole JSON object in a Claude Code Keychain entry, or None when it's
+    missing, locked, or not JSON."""
     try:
         out = subprocess.run(
             ["security", "find-generic-password", "-s", service, "-w"],
@@ -188,12 +193,19 @@ def _keychain_claude_credentials(service: str = "Claude Code-credentials") -> Cl
     if out.returncode != 0:
         return None
     try:
-        oauth = json.loads(out.stdout).get("claudeAiOauth", {})
+        store = json.loads(out.stdout)
     except ValueError:
         return None
+    return store if isinstance(store, dict) else None
+
+
+def _keychain_claude_credentials(service: str = "Claude Code-credentials") -> ClaudeCredentials | None:
+    """Read a Claude Code Keychain entry, or None when it holds no login."""
+    store = _read_keychain_store(service) or {}
+    oauth = store.get("claudeAiOauth") or {}
     if not oauth.get("accessToken"):
         return None
-    return ClaudeCredentials(oauth=oauth, keychain_service=service)
+    return ClaudeCredentials(oauth=oauth, keychain_service=service, store=store)
 
 
 def _keychain_account() -> str:
@@ -209,31 +221,52 @@ def _security_quote(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _keychain_write_command(creds: ClaudeCredentials, store: dict) -> str:
+    return " ".join([
+        "add-generic-password -U",
+        "-a", _security_quote(_keychain_account()),
+        "-s", _security_quote(creds.keychain_service or ""),
+        "-w", _security_quote(json.dumps(store)),
+    ]) + "\n"
+
+
+def _can_write_back(creds: ClaudeCredentials) -> bool:
+    """False when the Keychain entry is too long for `security -i`, which reads
+    4096 bytes a line. A longer entry would be cut, so the caller must not
+    spend the refresh token on a login it cannot save."""
+    if creds.file_path is not None or not creds.keychain_service:
+        return True
+    command = _keychain_write_command(creds, {**creds.store, "claudeAiOauth": creds.oauth})
+    return len(command.encode()) <= SECURITY_LINE_LIMIT - REFRESHED_LOGIN_HEADROOM
+
+
 def _persist_credentials(creds: ClaudeCredentials) -> bool:
-    """Write the blob back where it came from, so Claude Code and the dashboard
+    """Write the login back where it came from, so Claude Code and the dashboard
     keep sharing one credential. This matters most when the server rotates the
     refresh token: a new one we kept to ourselves would strand Claude Code
-    holding a dead one."""
-    blob = json.dumps({"claudeAiOauth": creds.oauth})
+    holding a dead one.
+
+    Claude Code keeps other keys in the same entry, such as MCP sign-ins. Read
+    the entry again and replace the login only, so those keys survive."""
     if creds.file_path is not None:
+        store = {**(_read_json(creds.file_path) or creds.store), "claudeAiOauth": creds.oauth}
         try:
-            creds.file_path.write_text(blob)
+            creds.file_path.write_text(json.dumps(store))
             creds.file_path.chmod(0o600)
         except OSError:
             return False
         return True
     if not creds.keychain_service:
         return False
+    store = {**(_read_keychain_store(creds.keychain_service) or creds.store),
+             "claudeAiOauth": creds.oauth}
     # Fed over stdin rather than argv: a token in a command line is visible to
     # every process on the machine via `ps` for as long as the call runs.
-    line = " ".join([
-        "add-generic-password -U",
-        "-a", _security_quote(_keychain_account()),
-        "-s", _security_quote(creds.keychain_service),
-        "-w", _security_quote(blob),
-    ])
+    command = _keychain_write_command(creds, store)
+    if len(command.encode()) >= SECURITY_LINE_LIMIT:
+        return False
     try:
-        out = subprocess.run(["security", "-i"], input=line + "\n",
+        out = subprocess.run(["security", "-i"], input=command,
                              capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -454,9 +487,12 @@ def _claude_usage_from_token(token: str, plan: str) -> ToolUsage:
 
 
 SIGNED_OUT = "signed out · run claude auth login"
+RENEW_IN_CLAUDE_CODE = "login expired · open Claude Code to renew it"
 
 
 def _refreshed_or_signed_out(creds: ClaudeCredentials) -> ClaudeCredentials:
+    if not _can_write_back(creds):
+        raise AuthExpired(RENEW_IN_CLAUDE_CODE)
     fresh = _refresh_claude_token(creds)
     if fresh is None:
         raise AuthExpired(SIGNED_OUT)

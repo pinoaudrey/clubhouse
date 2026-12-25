@@ -4,6 +4,7 @@ profiles, the read cache, rate-limit backoff, and OAuth token refresh."""
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 import urllib.error
 import time
@@ -618,6 +619,7 @@ def test_keychain_write_round_trips_a_quoted_payload(monkeypatch: pytest.MonkeyP
 
     class Result:
         returncode = 0
+        stdout = ""
 
     def fake_run(argv, **kw):
         captured["argv"], captured["input"] = argv, kw.get("input")
@@ -633,6 +635,78 @@ def test_keychain_write_round_trips_a_quoted_payload(monkeypatch: pytest.MonkeyP
     line = captured["input"]
     assert "add-generic-password -U" in line and "Claude Code-credentials-abc" in line
     assert '\\"' in line and "\\\\" in line  # quotes and backslashes escaped for the tool
+
+
+class FakeKeychain:
+    """Stands in for `security`: serves one entry and records each write."""
+
+    def __init__(self, store: dict):
+        self.store = store
+        self.writes: list[dict] = []
+
+    def run(self, argv, **kw):
+        result = type("Result", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if argv[1] == "find-generic-password":
+            result.stdout = json.dumps(self.store)
+        else:
+            self.store = json.loads(shlex.split(kw["input"])[-1])
+            self.writes.append(self.store)
+        return result
+
+
+def _expired_store(**siblings) -> dict:
+    return {"claudeAiOauth": _oauth_creds(oauth={"expiresAt": 0}).oauth, **siblings}
+
+
+def _grant(url, body, timeout=10):
+    return {"access_token": "tok-new", "refresh_token": "refresh-new", "expires_in": 28800}
+
+
+def test_a_refresh_keeps_the_mcp_sign_ins_in_the_keychain(monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+
+    keychain = FakeKeychain(_expired_store(mcpOAuth={"linear": {"accessToken": "old"}}))
+    monkeypatch.setattr(usage_module.subprocess, "run", keychain.run)
+    creds = usage_module._keychain_claude_credentials()
+    # Claude Code signs in to another server between our read and our write.
+    keychain.store["mcpOAuth"]["notion"] = {"accessToken": 'n"1'}
+    monkeypatch.setattr(usage_module, "_post_json", _grant)
+
+    assert usage_module._refreshed_or_signed_out(creds).token == "tok-new"
+    assert keychain.writes[-1]["mcpOAuth"] == {
+        "linear": {"accessToken": "old"}, "notion": {"accessToken": 'n"1'}}
+    assert keychain.writes[-1]["claudeAiOauth"]["refreshToken"] == "refresh-new"
+
+
+def test_a_refresh_keeps_the_mcp_sign_ins_in_the_credentials_file(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import usage as usage_module
+
+    path = tmp_path / ".credentials.json"
+    path.write_text(json.dumps(_expired_store(mcpOAuth={"linear": {"accessToken": "old"}})))
+    creds = usage_module._profile_credentials(
+        usage_module.ClaudeProfile(label="max", config_dir=tmp_path))
+    monkeypatch.setattr(usage_module, "_post_json", _grant)
+
+    usage_module._refreshed_or_signed_out(creds)
+    saved = json.loads(path.read_text())
+    assert saved["mcpOAuth"] == {"linear": {"accessToken": "old"}}
+    assert saved["claudeAiOauth"]["accessToken"] == "tok-new"
+
+
+def test_an_entry_too_long_to_save_is_never_refreshed(monkeypatch: pytest.MonkeyPatch):
+    """`security -i` cuts a line at 4096 bytes. Spending the refresh token and
+    then failing to save the new one would sign Claude Code out."""
+    import usage as usage_module
+
+    keychain = FakeKeychain(_expired_store(mcpOAuth={"linear": {"accessToken": "x" * 4096}}))
+    monkeypatch.setattr(usage_module.subprocess, "run", keychain.run)
+    posts = []
+    monkeypatch.setattr(usage_module, "_post_json", lambda *a, **kw: posts.append(a))
+
+    with pytest.raises(usage_module.AuthExpired, match="open Claude Code"):
+        usage_module._refreshed_or_signed_out(usage_module._keychain_claude_credentials())
+    assert posts == [] and keychain.writes == []
 
 
 
