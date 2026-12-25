@@ -7,7 +7,7 @@ import Foundation
 
 public struct HUDSnapshot: Codable, Equatable {
     public let version: Int
-    public let generatedAt: Date?
+    public private(set) var generatedAt: Date?
     public let subscriptions: [Subscription]
     public let agents: [Agent]
     public let value: ValueBlock?
@@ -62,6 +62,14 @@ public struct HUDSnapshot: Codable, Equatable {
         self.swap = swap
         self.staticFindings = staticFindings
         self.decisions = decisions
+    }
+
+    /// Equal in everything but `generatedAt`, which the daemon moves on every
+    /// rebuild whether or not anything changed.
+    static func sameContent(_ a: HUDSnapshot?, _ b: HUDSnapshot?) -> Bool {
+        guard var a, let b else { return a == nil && b == nil }
+        a.generatedAt = b.generatedAt
+        return a == b
     }
 }
 

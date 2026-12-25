@@ -5,6 +5,10 @@ import SwiftUI
 /// cache the daemon also writes; if both fail the snapshot goes nil and the UI
 /// shows its offline state. A separate 30s ticker nudges `now` so countdowns
 /// keep moving without refetching.
+///
+/// Every publish rasterizes the menu-bar glance and redraws an open card, and
+/// most polls bring nothing new. So a poll publishes only when the content
+/// changed or the minute turned, which is as fine as any age or clock on screen.
 @MainActor
 public final class HUDStore: ObservableObject {
     @Published public private(set) var snapshot: HUDSnapshot?
@@ -66,23 +70,25 @@ public final class HUDStore: ObservableObject {
 
     public func refresh() async {
         if let fresh = await fetchFromDaemon() {
-            isDaemonReachable = true
+            setDaemonReachable(true)
             apply(fresh)
             return
         }
-        isDaemonReachable = false
-        if let cached = readFromCache() {
-            apply(cached)
-            return
-        }
-        snapshot = nil
-        isOffline = true
+        setDaemonReachable(false)
+        apply(readFromCache())
     }
 
-    private func apply(_ snap: HUDSnapshot) {
+    // @Published fires on every assignment, equal or not.
+    private func setDaemonReachable(_ reachable: Bool) {
+        if isDaemonReachable != reachable { isDaemonReachable = reachable }
+    }
+
+    func apply(_ snap: HUDSnapshot?, at date: Date = Date()) {
+        if isOffline != (snap == nil) { isOffline = snap == nil }
+        let minuteTurned = !Calendar.current.isDate(date, equalTo: now, toGranularity: .minute)
+        guard minuteTurned || !HUDSnapshot.sameContent(snapshot, snap) else { return }
         snapshot = snap
-        now = Date()
-        isOffline = false
+        now = date
     }
 
     private func fetchFromDaemon() async -> HUDSnapshot? {
