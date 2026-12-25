@@ -85,6 +85,36 @@ final class FreshnessTests: XCTestCase {
         XCTAssertEqual(s.currentDelay, DaemonSupervision.firstDelay * 2)
     }
 
+    func testADaemonThatStartsAndDiesBacksOff() {
+        // Every launch gives a process, and each one is dead by the next check,
+        // five seconds later.
+        var s = DaemonSupervision()
+        var launches: [TimeInterval] = []
+        for second in stride(from: 0.0, through: 1_200, by: 5) {
+            let tick = now.addingTimeInterval(second)
+            guard s.shouldAttempt(daemonUnreachable: true, daemonIsRunning: false, now: tick) else { continue }
+            launches.append(second)
+            s.recordLaunch(spawned: true, isAnswering: false, now: tick)
+        }
+        XCTAssertEqual(launches, [0, 15, 45, 105, 225, 465, 765, 1_065])
+    }
+
+    func testALaunchedDaemonThatAnswersClearsTheBackoff() {
+        var s = DaemonSupervision()
+        s.recordLaunch(spawned: true, isAnswering: false, now: now)
+        s.noteHealthy()
+        XCTAssertTrue(s.shouldAttempt(daemonUnreachable: true, daemonIsRunning: false,
+                                      now: now.addingTimeInterval(5)))
+    }
+
+    func testALaunchThatFindsADaemonAlreadyAnsweringIsASuccess() {
+        var s = DaemonSupervision()
+        s.recordLaunch(spawned: false, isAnswering: true, now: now)
+        XCTAssertEqual(s.currentDelay, 0)
+        s.recordLaunch(spawned: false, isAnswering: false, now: now)
+        XCTAssertEqual(s.currentDelay, DaemonSupervision.firstDelay)
+    }
+
     func testBackoffIsCapped() {
         var s = DaemonSupervision()
         for _ in 0..<20 { s.recordAttempt(succeeded: false, now: now) }
