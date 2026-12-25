@@ -583,6 +583,9 @@ class HudDaemon:
             write_snapshot_atomic(self.cache_path, snapshot)
 
     def poll_usage_once(self) -> None:
+        # This poll answers any request made before it, such as a retry that came
+        # due while the launch polls ran.
+        self._usage_due.clear()
         # One discovery, shared: reading the trees twice could hand build_snapshot
         # a usage list and a profile list that disagree about what exists.
         profiles = claude_profiles()

@@ -904,6 +904,14 @@ def test_a_poll_before_the_retry_is_due_is_not_a_backoff_step(retrying):
     assert second is not first and second.delay == 15
 
 
+def test_a_retry_that_came_due_before_a_poll_does_not_cause_a_second_one(retrying):
+    """At launch the slow setup check can outlast the first retry's delay."""
+    daemon, poll = retrying
+    poll(LOST).fire()
+    poll(_claude_usage())
+    assert not daemon._usage_due.is_set()
+
+
 def test_stop_cancels_the_retry(retrying):
     daemon, poll = retrying
     timer = poll(LOST)

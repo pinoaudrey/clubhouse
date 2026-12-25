@@ -21,6 +21,7 @@ import http.client
 import json
 import math
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
@@ -271,6 +272,8 @@ def _post_json(url: str, body: dict, timeout: float = 10) -> dict | None:
             return None
         raise TransientFailure(SIGN_IN_SERVICE_ERROR) from exc
     except _NETWORK_ERRORS as exc:
+        if _is_bad_certificate(exc):
+            raise TransientFailure(BAD_CERTIFICATE) from exc
         raise TransientFailure(NO_NETWORK, network=True) from exc
     except ValueError as exc:  # an answer that is not JSON
         raise TransientFailure(SIGN_IN_SERVICE_ERROR) from exc
@@ -381,6 +384,13 @@ SIGN_IN_SERVICE_ERROR = "sign-in service error · retries by itself"
 # No answer, or one cut off on the way: DNS, refused, reset, TLS, timeout.
 # HTTPError is an OSError too, so catch it first.
 _NETWORK_ERRORS = (OSError, http.client.HTTPException)
+BAD_CERTIFICATE = "certificate refused · check the clock and any proxy"
+
+
+def _is_bad_certificate(exc: Exception) -> bool:
+    """A certificate this machine does not trust. The network is up and a quick
+    retry does not help, so it must not read as a lost connection."""
+    return isinstance(getattr(exc, "reason", exc), ssl.SSLCertVerificationError)
 
 
 class TransientFailure(Exception):
@@ -486,7 +496,9 @@ def _claude_usage_from_token(token: str, plan: str) -> ToolUsage:
         if exc.code == 401:
             raise Unauthorized() from exc
         return ToolUsage(tool="claude", plan=plan, error=str(exc)[:60])
-    except _NETWORK_ERRORS:
+    except _NETWORK_ERRORS as exc:
+        if _is_bad_certificate(exc):
+            return ToolUsage(tool="claude", plan=plan, error=BAD_CERTIFICATE)
         return ToolUsage(tool="claude", plan=plan, error=NO_NETWORK, network_failed=True)
     except Exception as exc:  # network down, DNS, timeout
         return ToolUsage(tool="claude", plan=plan, error=str(exc)[:60])
