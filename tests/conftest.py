@@ -8,23 +8,37 @@ regardless of where and under what wrapper it runs.
   from the environment. Proxy wrappers (Socket Firewall, corporate proxies)
   would intercept those loopback requests and fail them, so proxy variables
   are stripped for every test.
+- Code that defaults to `Path.home()` would read the real home of whoever runs
+  the suite: every Claude and Codex transcript on the machine, and the real
+  `~/.cache/agenthud`. Every test gets an empty home of its own instead, and the
+  bundled price table instead of a download.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from helpers import _write_jsonl
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+import pricing  # noqa: E402
+from helpers import _write_jsonl  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
 def _neutral_cwd(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _own_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.setattr(pricing, "_fetch_live_prices", lambda timeout=8.0: None)
 
 
 @pytest.fixture(autouse=True)

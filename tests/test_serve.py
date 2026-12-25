@@ -566,7 +566,8 @@ def running_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     daemon.poll_usage_once()
     daemon.poll_activity_once()
     server = make_server("127.0.0.1", 0, daemon)  # port 0 -> an ephemeral free port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    # shutdown() waits for the next poll, and the default interval is 0.5 s
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     host, port = server.server_address
     try:
