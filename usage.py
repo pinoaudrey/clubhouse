@@ -565,9 +565,10 @@ class _RolloutScan:
     inode: int = 0
     offset: int = 0  # end of the last complete line that was read
     tail: bytes = b""  # the bytes just before `offset`, to prove the file only grew
-    # An event with no timestamp takes the file's mtime, which moves with every
-    # write, so a file that holds one is always read from the start.
-    undated: bool = False
+    # Read the whole file again next time. An event with no timestamp takes the
+    # file's mtime, which moves with every write, and an event on a line that has
+    # no newline yet can still change.
+    from_start: bool = False
     latest: tuple[datetime, dict] | None = None
     account_latest: tuple[datetime, dict] | None = None
 
@@ -601,6 +602,8 @@ def _scan_rollout(path: Path) -> _RolloutScan | None:
                 if line.endswith(b"\n"):
                     scan.offset += len(line)
                     scan.tail = line[-_ROLLOUT_TAIL_BYTES:]
+                elif b'"rate_limits"' in line:
+                    scan.from_start = True
                 if b'"rate_limits"' in line:
                     _fold_rate_limits(scan, line, fallback_at)
     except OSError:
@@ -613,7 +616,7 @@ def _scan_rollout(path: Path) -> _RolloutScan | None:
 def _resumed(fh, known: _RolloutScan | None, stat: os.stat_result) -> _RolloutScan | None:
     """A copy of the known scan to continue from, or None when the file must be
     read from the start: it was replaced, cut, or rewritten."""
-    if known is None or known.undated or known.inode != stat.st_ino or stat.st_size < known.size:
+    if known is None or known.from_start or known.inode != stat.st_ino or stat.st_size < known.size:
         return None
     fh.seek(known.offset - len(known.tail))
     if fh.read(len(known.tail)) != known.tail:
@@ -631,7 +634,7 @@ def _fold_rate_limits(scan: _RolloutScan, line: bytes, fallback_at: datetime) ->
         return
     event_at = _parse_ts(event.get("timestamp"))
     if event_at is None:
-        scan.undated = True
+        scan.from_start = True
         event_at = fallback_at
     if event_at.tzinfo is None:
         event_at = event_at.replace(tzinfo=timezone.utc)

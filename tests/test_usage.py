@@ -807,6 +807,15 @@ def test_codex_usage_rereads_a_rewritten_rollout(tmp_path: Path, filler: int):
     assert _codex_pct(tmp_path / "codex") == 5
 
 
+def test_codex_usage_does_not_keep_an_event_from_an_unfinished_line(tmp_path: Path):
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(json.dumps(_limit_event("2026-08-04T10:00:00Z", 90)))  # no newline yet
+    assert _codex_pct(tmp_path / "codex") == 90
+    _write_jsonl(rollout, [_limit_event("2026-08-04T09:00:00Z", 5)] * 2)
+    assert _codex_pct(tmp_path / "codex") == 5
+
+
 def test_codex_usage_forgets_rollouts_that_left_the_scan(tmp_path: Path):
     import usage as usage_module
 
