@@ -673,8 +673,8 @@ def test_a_failed_setup_poll_clears_the_block_rather_than_keeping_the_last_good_
 
 
 def _last_run(**kw) -> dict:
-    """What the previous daemon left in hud.json: one subscription, its value,
-    and answers that must not come back."""
+    """What the previous daemon left in hud.json: one subscription, and answers
+    that must not come back."""
     sub = {"id": "claude-team", "provider": "claude", "label": "Claude Team", "windows": [],
            "read_at": "2026-12-24T00:00:00+00:00", "active_agents": 7}
     return {"version": 6, "generated_at": "2026-12-24T00:00:00+00:00", "subscriptions": [sub],
@@ -782,24 +782,51 @@ def test_the_first_answer_already_holds_the_live_sessions(launch, monkeypatch: p
     assert [a["pid"] for a in first[0]["agents"]] == [1, 2]
 
 
-def test_the_last_quota_shows_until_the_launch_polls_end(launch):
+def test_the_last_quota_shows_until_the_quota_polls_end(launch):
     launch.cache.write_text(json.dumps(_last_run()))
     launch.start()
     assert launch.agents_built.wait(10)
     snap = launch.get()
     assert [s["id"] for s in snap["subscriptions"]] == ["claude-team"]
     assert snap["subscriptions"][0]["read_at"] == "2026-12-24T00:00:00+00:00"
-    assert snap["value"] == {"today_usd": 3.0}
+    assert snap["value"] is None  # it has no age of its own
     assert snap["soonest_reset"] == {"subscription_id": "claude-team"}
     assert [a["pid"] for a in snap["agents"]] == [1, 2]
-    assert [snap[k] for k in ("setup", "swap", "static", "decisions")] == [None] * 4
+    assert [snap[k] for k in ("setup", "swap", "static")] == [None] * 3
 
     launch.release.set()
     assert launch.primed.wait(10)
-    launch.daemon.poll_activity_once()  # the next rebuild leaves the old plan out
     snap = launch.get()
     assert [s["provider"] for s in snap["subscriptions"]] == ["claude", "codex"]
-    assert snap["value"] != {"today_usd": 3.0}
+
+
+def test_an_old_account_is_gone_before_the_slow_setup_check(launch, monkeypatch: pytest.MonkeyPatch):
+    """The menu bar shows the first active Claude plan, so a carried one must not
+    outlive the polls that say who is signed in."""
+    old = {**_last_run()["subscriptions"][0], "active": True}
+    launch.cache.write_text(json.dumps(_last_run(subscriptions=[old])))
+    in_setup, finish = threading.Event(), threading.Event()
+
+    def slow_setup():
+        in_setup.set()
+        assert finish.wait(10)
+
+    monkeypatch.setattr(serve_module, "collect_setup", slow_setup)
+    launch.start()
+    launch.release.set()
+    try:
+        assert in_setup.wait(10)
+        assert "claude-team" not in [s["id"] for s in launch.get()["subscriptions"]]
+    finally:
+        finish.set()
+
+
+def test_decisions_are_read_while_the_usage_poll_is_blocked(launch, monkeypatch: pytest.MonkeyPatch):
+    read = threading.Event()
+    monkeypatch.setattr(serve_module, "collect_decisions", lambda: read.set())
+    launch.start()
+    assert read.wait(10)
+    assert not launch.release.is_set()
 
 
 def test_a_fresh_reading_replaces_only_its_own_carried_card(
@@ -815,13 +842,11 @@ def test_a_fresh_reading_replaces_only_its_own_carried_card(
     snap = daemon.snapshot()
     assert [(s["id"], s["label"]) for s in snap["subscriptions"]] == [
         ("codex", "Codex Max"), ("claude-team", "Claude Team")]
-    assert snap["value"] == {"today_usd": 3.0}  # no fresh one yet
     assert snap["soonest_reset"] == {"subscription_id": "claude-team"}
 
-    daemon._usages, daemon._value = [_codex_usage()], {"today_usd": 1.0}
+    daemon._usages = [_codex_usage()]
     daemon.poll_activity_once()
     snap = daemon.snapshot()
-    assert snap["value"] == {"today_usd": 1.0}
     assert snap["soonest_reset"]["subscription_id"] == "codex"
 
 
@@ -835,13 +860,14 @@ def test_carried_subscriptions_count_the_agents_running_now(
     monkeypatch.setattr(serve_module, "claude_profiles", lambda: claude_profiles(tmp_path))
     monkeypatch.setattr(serve_module, "running_agents", _fake_agents)
     monkeypatch.setattr(serve_module, "enrich", lambda agents, **kw: agents)
+    monkeypatch.setattr(serve_module, "collect_decisions", lambda: None)
 
     daemon = HudDaemon(cache_path=path)
     assert daemon.snapshot()["subscriptions"][0]["active_agents"] == 0
     built = threading.Event()
     rebuild = daemon._rebuild
     monkeypatch.setattr(daemon, "_rebuild", lambda: (rebuild(), built.set()))
-    daemon.start_activity_polling()
+    daemon.start_first_polling()
     assert built.wait(10)
     daemon.stop()
     snap = daemon.snapshot()
@@ -854,7 +880,6 @@ def test_carried_subscriptions_count_the_agents_running_now(
     json.dumps(_last_run(version=5)),
     json.dumps(_last_run(subscriptions=None)),
     json.dumps(_last_run(subscriptions=[{"label": "no id"}])),
-    json.dumps(_last_run(value=3)),
     json.dumps(_last_run(soonest_reset=[])),
 ])
 def test_an_unusable_cache_gives_the_empty_state(tmp_path: Path, text):
@@ -875,16 +900,16 @@ def test_a_second_daemon_stops_at_bind_before_any_poll(launch):
     assert not launch.cache.exists()
 
 
-def test_the_activity_loop_starts_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_the_first_loops_start_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     loops = []
     monkeypatch.setattr(HudDaemon, "_loop", lambda self, fn, *args: loops.append(fn.__name__))
     monkeypatch.setattr(serve_module, "claude_profiles", lambda: [])
     daemon = HudDaemon(cache_path=tmp_path / "hud.json")
-    daemon.start_activity_polling()
+    daemon.start_first_polling()
     daemon.start_polling()
     for thread in daemon._threads:
         thread.join(10)
-    assert loops.count("poll_activity_once") == 1
+    assert loops.count("poll_activity_once") == loops.count("poll_decisions_once") == 1
     assert {"poll_usage_once", "poll_setup_once"} <= set(loops)
 
 

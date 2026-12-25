@@ -540,21 +540,21 @@ def _comparable(snapshot: dict) -> dict:
 
 def _last_quota(path: Path) -> dict:
     """The quota part of the snapshot the previous daemon left on disk, or {}
-    when there is none this version can use. Only the parts that say how old
-    they are: a setup or swap answer from the last run is never brought back."""
+    when there is none this version can use. Only the parts that say when they
+    were true: a value, setup, or swap answer from the last run is never brought
+    back."""
     try:
         old = json.loads(path.read_text())
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(old, dict) or old.get("version") != SCHEMA_VERSION:
         return {}
-    subs, value, soonest = (old.get(k) for k in ("subscriptions", "value", "soonest_reset"))
+    subs, soonest = old.get("subscriptions"), old.get("soonest_reset")
     if not (isinstance(subs, list) and subs
             and all(isinstance(s, dict) and isinstance(s.get("id"), str) for s in subs)
-            and isinstance(value, (dict, type(None)))
             and isinstance(soonest, (dict, type(None)))):
         return {}
-    return {"subscriptions": subs, "value": value, "soonest_reset": soonest}
+    return {"subscriptions": subs, "soonest_reset": soonest}
 
 
 class HudDaemon:
@@ -575,7 +575,7 @@ class HudDaemon:
         self._swap: dict | None = None
         self._static: dict | None = None
         self._decisions: dict | None = None
-        self._activity_started = False
+        self._started: set[str] = set()  # the loops that start_first_polling began
         self._last_quota = _last_quota(self.cache_path)
         self._snapshot = self._with_last_quota(build_snapshot([], None, [], None, [], None))
         self._last_comparable = _comparable(self._snapshot)
@@ -599,8 +599,7 @@ class HudDaemon:
                 for sub in self._last_quota["subscriptions"]}
         subs.update((sub["id"], sub) for sub in snapshot["subscriptions"])
         return {**snapshot, "subscriptions": list(subs.values()),
-                **{key: self._last_quota[key] for key in ("value", "soonest_reset")
-                   if snapshot[key] is None}}
+                "soonest_reset": snapshot["soonest_reset"] or self._last_quota["soonest_reset"]}
 
     def _rebuild(self) -> None:
         with self._lock:
@@ -683,9 +682,17 @@ class HudDaemon:
             if wake.wait(interval) and wake is not self._stop:
                 wake.clear()
 
-    def start_activity_polling(self) -> None:
-        """Read the live sessions once, then start their loop ahead of the rest.
-        start_polling skips it then."""
+    def drop_last_quota(self) -> None:
+        """The usage and swap polls have both answered. What they did not name is
+        gone, such as a plan that was signed out since the last run, and must not
+        stay on the card as the account that is paying."""
+        with self._lock:
+            self._last_quota = {}
+        self._rebuild()
+
+    def start_first_polling(self) -> None:
+        """Read the live sessions once, then start the loops that feed NEEDS YOU
+        ahead of the rest. start_polling skips them then."""
         # Agents are matched to subscriptions through the trees, which otherwise
         # only the usage poll reads, and it can be slow to answer.
         try:
@@ -698,17 +705,14 @@ class HudDaemon:
             self.poll_activity_once()
         except Exception:  # the loop retries
             pass
-        self._activity_started = True
-        thread = threading.Thread(target=self._loop, daemon=True,
-                                  args=(self.poll_activity_once, ACTIVITY_POLL_SECONDS))
-        thread.start()
-        self._threads.append(thread)
+        for fn, interval in ((self.poll_activity_once, ACTIVITY_POLL_SECONDS),
+                             (self.poll_decisions_once, DECISIONS_POLL_SECONDS)):
+            self._started.add(fn.__name__)
+            thread = threading.Thread(target=self._loop, args=(fn, interval), daemon=True)
+            thread.start()
+            self._threads.append(thread)
 
     def start_polling(self) -> None:
-        with self._lock:
-            # The launch polls are over. What they did not answer is gone, such
-            # as a plan that was signed out since the last run.
-            self._last_quota = {}
         for fn, interval, wake in ((self.poll_usage_once, USAGE_POLL_SECONDS, self._usage_due),
                                    (self.poll_setup_once, SETUP_POLL_SECONDS, None),
                                    (self.poll_swap_once, SWAP_POLL_SECONDS, None),
@@ -716,7 +720,7 @@ class HudDaemon:
                                    (self.poll_decisions_once, DECISIONS_POLL_SECONDS, None),
                                    (self.poll_activity_once, ACTIVITY_POLL_SECONDS, None)):
             thread = threading.Thread(target=self._loop, args=(fn, interval, wake), daemon=True)
-            if fn == self.poll_activity_once and self._activity_started:
+            if fn.__name__ in self._started:
                 continue
             thread.start()
             self._threads.append(thread)
@@ -791,17 +795,16 @@ def serve(host: str = "127.0.0.1", port: int = 8737) -> None:
     # read the live sessions and answer, while the slow polls below still run.
     server = make_server(host, port, daemon)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    daemon.start_activity_polling()
+    daemon.start_first_polling()
     server_thread.start()
     print(f"agenthud serve: HUD snapshot on http://{host}:{port}/v1/hud (cache {daemon.cache_path})")
 
     # prime once so /v1/hud has data on the first request; a failing collector must
-    # (decisions is not primed here: its read can wait for a slow page, and its own
-    # thread polls it at once)
     # log and let startup continue rather than kill the daemon (the loop retries).
-    for prime in (daemon.poll_usage_once, daemon.poll_setup_once,
-                  daemon.poll_swap_once, daemon.poll_static_once,
-                  daemon.poll_activity_once):
+    # Setup comes after drop_last_quota, because it can take tens of seconds.
+    # Activity and decisions have their own loops already.
+    for prime in (daemon.poll_usage_once, daemon.poll_swap_once, daemon.drop_last_quota,
+                  daemon.poll_setup_once, daemon.poll_static_once):
         try:
             prime()
         except Exception as exc:
