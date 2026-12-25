@@ -33,7 +33,8 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
 
 ## Polling
 
-- Subscription usage polls every 180 seconds, always through usage.py's cache and
+- Subscription usage polls every 180 seconds (an account that gets no answer because
+  the network is down is retried after 15 seconds, doubling up to 180), always through usage.py's cache and
   429 backoff, because the Anthropic usage endpoint is rate-limited per account
   and shared with every live Claude Code session. This daemon is meant to be the
   single resident poller.

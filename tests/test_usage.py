@@ -202,7 +202,7 @@ def usage_probe(monkeypatch: pytest.MonkeyPatch):
         calls = 0
         fail: Exception | None = None  # set to RateLimited/Unauthorized to raise on the next call
         fail_calls: int | None = None  # how many calls `fail` applies to; None means every one
-        error: str | None = None  # set to simulate a transient (non-429) failure
+        error: str | None = None  # set to simulate a failed connection
         pct = 40.0
         refreshes = 0
         refresh_ok = True  # flip off to simulate a dead/revoked refresh token
@@ -220,7 +220,7 @@ def usage_probe(monkeypatch: pytest.MonkeyPatch):
                 probe.fail_calls -= 1
             raise probe.fail
         if probe.error is not None:
-            return ToolUsage(tool="claude", plan=plan, error=probe.error)
+            return ToolUsage(tool="claude", plan=plan, error=probe.error, network_failed=True)
         return ToolUsage(tool="claude", plan=plan, windows=[UsageWindow("5h", probe.pct)])
 
     def fake_creds(profile):
@@ -607,6 +607,159 @@ def test_refresh_returns_none_when_the_grant_is_refused(monkeypatch: pytest.Monk
 
     assert usage_module._refresh_claude_token(_oauth_creds()) is None
     assert persisted == []  # nothing to write when the refresh failed
+
+
+@pytest.fixture
+def servers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """An account on disk, with the token and usage endpoints faked at urlopen.
+    Set `token` or `usage` to a dict or bytes (a 200 answer), an int (an HTTP
+    error) or an exception. `calls` lists the endpoints that were asked."""
+    import io
+    from types import SimpleNamespace
+
+    import usage as usage_module
+
+    usage_module._claude_cache.clear()
+    fake = SimpleNamespace(
+        calls=[], headers={}, usage={"five_hour": {"utilization": 40.0}},
+        token={"access_token": "tok-new", "refresh_token": "refresh-new", "expires_in": 28800})
+
+    def urlopen(req, timeout=None):
+        kind = "token" if req.full_url == usage_module.CLAUDE_OAUTH_TOKEN_URL else "usage"
+        fake.calls.append(kind)
+        answer = getattr(fake, kind)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(req.full_url, answer, "no", fake.headers, None)
+        return io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+
+    def sign_in(name=".claude-personal", expires_in=-60.0):
+        tree = tmp_path / name
+        tree.mkdir(exist_ok=True)
+        (tree / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "tok-old", "refreshToken": "refresh-old",
+            "expiresAt": int((time.time() + expires_in) * 1000)}}))
+        return usage_module.ClaudeProfile(label=name, config_dir=tree)
+
+    fake.sign_in = sign_in
+    monkeypatch.setattr(usage_module.urllib.request, "urlopen", urlopen)
+    yield fake
+    usage_module._claude_cache.clear()
+
+
+OFFLINE = urllib.error.URLError(OSError("nodename nor servname provided"))
+
+
+@pytest.mark.parametrize("failure", [OFFLINE, TimeoutError("timed out"), ConnectionResetError()])
+def test_a_refresh_while_offline_is_not_a_sign_out(servers, failure):
+    """A Mac that wakes before its Wi-Fi: the login expired overnight and the
+    refresh cannot be sent. That says nothing about the login."""
+    import usage as usage_module
+
+    profile = servers.sign_in(expires_in=3600)
+    usage_module.fetch_claude_usage_for(profile)
+    servers.sign_in(expires_in=-60)
+    servers.token = failure
+
+    offline = usage_module.fetch_claude_usage_for(profile, force=True)
+    assert offline.windows[0].pct == 40.0  # the last reading stays
+    assert offline.stale == usage_module.NO_NETWORK and offline.network_failed
+    assert usage_module._cache_entry(profile).cooldown_until == 0.0
+
+    servers.token = {"access_token": "tok-new", "expires_in": 28800}
+    back = usage_module.fetch_claude_usage_for(profile, force=True)
+    assert not back.stale and not back.network_failed
+
+
+@pytest.mark.parametrize("code", [400, 401, 403])
+def test_a_refused_refresh_signs_out_and_sits_out(servers, code):
+    import usage as usage_module
+
+    profile = servers.sign_in()
+    servers.token = code
+    refused = usage_module.fetch_claude_usage_for(profile)
+    assert refused.error == usage_module.SIGNED_OUT and not refused.network_failed
+
+    usage_module.fetch_claude_usage_for(profile, force=True)
+    assert servers.calls == ["token"]
+    left = usage_module._cache_entry(profile).cooldown_until - time.monotonic()
+    assert left > usage_module.AUTH_FAILURE_COOLDOWN_SECONDS - 60
+
+
+@pytest.mark.parametrize("answer", [500, 503, 408, b"<html>", b"[]", b"null", {"token_type": "bearer"}])
+def test_a_token_server_error_is_not_a_sign_out(servers, answer):
+    import usage as usage_module
+
+    profile = servers.sign_in()
+    servers.token = answer
+    failed = usage_module.fetch_claude_usage_for(profile)
+    assert failed.error == usage_module.SIGN_IN_SERVICE_ERROR
+    assert not failed.network_failed  # the server answered: no early retry
+    assert usage_module._cache_entry(profile).cooldown_until == 0.0
+
+
+def test_a_429_from_the_token_endpoint_backs_off_like_one_from_usage(servers):
+    import usage as usage_module
+
+    profile = servers.sign_in()
+    servers.token = 429
+    limited = usage_module.fetch_claude_usage_for(profile)
+    assert limited.error == "rate limited · retry 2m" and not limited.network_failed
+
+    entry = usage_module._cache_entry(profile)
+    assert entry.backoff == usage_module.RATE_LIMIT_BACKOFF_START
+    usage_module.fetch_claude_usage_for(profile, force=True)
+    assert servers.calls == ["token"]
+
+    entry.cooldown_until, servers.headers = 0.0, {"Retry-After": "45"}
+    assert usage_module.fetch_claude_usage_for(profile).error == "rate limited · retry 45s"
+
+
+def test_only_a_lost_connection_to_the_usage_endpoint_asks_for_an_early_retry(servers):
+    import usage as usage_module
+
+    profile = servers.sign_in(expires_in=3600)
+    servers.usage = OFFLINE
+    lost = usage_module.fetch_claude_usage_for(profile)
+    assert lost.error == usage_module.NO_NETWORK and lost.network_failed
+
+    for answer in (500, 403, 429, b"<html>"):
+        usage_module._claude_cache.clear()
+        servers.usage = answer
+        assert not usage_module.fetch_claude_usage_for(profile).network_failed
+
+    # A 401, then no network for the refresh: a retry would send the refused token again.
+    usage_module._claude_cache.clear()
+    servers.usage, servers.token = 401, OFFLINE
+    refused = usage_module.fetch_claude_usage_for(profile)
+    assert refused.error == usage_module.NO_NETWORK and not refused.network_failed
+
+
+def test_an_early_retry_asks_only_the_accounts_that_lost_the_network(servers):
+    """The retry polls every account, so the others must not reach the endpoint:
+    a good reading comes from the cache, and a server error is held."""
+    import usage as usage_module
+
+    healthy = servers.sign_in(".claude-healthy", expires_in=3600)
+    broken = servers.sign_in(".claude-broken", expires_in=3600)
+    lost = servers.sign_in(".claude-lost", expires_in=3600)
+    usage_module.fetch_claude_usage_for(healthy)
+    servers.usage = 500
+    error = usage_module.fetch_claude_usage_for(broken).error
+    servers.usage = OFFLINE
+    usage_module.fetch_claude_usage_for(lost)
+    servers.calls.clear()
+
+    again = usage_module.fetch_claude_usages([healthy, broken, lost])
+    assert servers.calls == ["usage"]
+    assert [u.network_failed for u in again] == [False, False, True]
+    assert again[1].error == error
+
+    # The next normal poll asks for the broken account again.
+    usage_module._cache_entry(broken).held_until -= 180
+    servers.usage = {"five_hour": {"utilization": 41.0}}
+    assert usage_module.fetch_claude_usage_for(broken).windows[0].pct == 41.0
 
 
 def test_keychain_write_round_trips_a_quoted_payload(monkeypatch: pytest.MonkeyPatch):

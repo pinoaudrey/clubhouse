@@ -43,6 +43,7 @@ from usage import collect_usage
 # the call reads cswap's own cache, so the pace costs nothing upstream.
 ACTIVITY_POLL_SECONDS = 2.0
 USAGE_POLL_SECONDS = 180.0
+USAGE_RETRY_SECONDS = 15.0  # after a network failure; doubles up to the poll interval
 SETUP_POLL_SECONDS = 60.0
 SWAP_POLL_SECONDS = 30.0
 # Static findings change when someone edits a document in ~/pitch, and the
@@ -559,6 +560,8 @@ class HudDaemon:
         self._last_comparable = _comparable(self._snapshot)
         self._stop = threading.Event()
         self._usage_due = threading.Event()
+        self._usage_retry: threading.Timer | None = None
+        self._usage_retry_delay = 0.0
         self._threads: list[threading.Thread] = []
 
     def snapshot(self) -> dict:
@@ -589,6 +592,7 @@ class HudDaemon:
             self._usages, self._fetched_at = usages, fetched_at
             self._profiles, self._value = profiles, value
         self._rebuild()
+        self._schedule_usage_retry()
 
     def poll_activity_once(self) -> None:
         agents = enrich(running_agents())
@@ -654,9 +658,35 @@ class HudDaemon:
             thread.start()
             self._threads.append(thread)
 
+    def _schedule_usage_retry(self) -> None:
+        """Wake the usage poll early when an account failed on the network, so
+        its numbers return soon after the connection does. Accounts that did
+        answer are inside usage.py's cache and are not asked again. At most one
+        timer exists: each poll replaces the last one."""
+        with self._lock:
+            timer, self._usage_retry = self._usage_retry, None
+            waiting = timer is not None and timer.is_alive()
+            if waiting:
+                timer.cancel()
+            if self._stop.is_set() or not any(u.network_failed for u in self._usages):
+                self._usage_retry_delay = 0.0
+                return
+            # A poll that ran before the retry was due (two run back to back at
+            # launch) is not another step of the backoff.
+            if not waiting:
+                self._usage_retry_delay = min(
+                    max(self._usage_retry_delay * 2, USAGE_RETRY_SECONDS), USAGE_POLL_SECONDS)
+            if self._usage_retry_delay < USAGE_POLL_SECONDS:  # else the normal poll is as soon
+                self._usage_retry = threading.Timer(self._usage_retry_delay, self._usage_due.set)
+                self._usage_retry.daemon = True
+                self._usage_retry.start()
+
     def stop(self) -> None:
         self._stop.set()
         self._usage_due.set()
+        with self._lock:
+            if self._usage_retry is not None:
+                self._usage_retry.cancel()
 
 
 # ---------------------------------------------------------------- http
