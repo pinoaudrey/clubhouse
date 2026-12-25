@@ -601,7 +601,9 @@ class HudDaemon:
                 known[key] = found[key]
             with self._lock:
                 self._usages = [readings[k] for k in (*found, "codex", "opencode") if k in readings]
-                self._profiles = [known[k] for k in found if k in known]
+                # A tree with no reading yet is listed too: a label depends on
+                # which other accounts exist, and must not change as they answer.
+                self._profiles = [known.get(k, found[k]) for k in found]
                 self._fetched_at = fetched_at
             self._rebuild()
 

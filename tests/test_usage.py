@@ -735,6 +735,32 @@ def test_collect_usage_reads_orgs_in_parallel_and_one_org_in_sequence(monkeypatc
     assert {at for _, at in seen} == {fetched_at}
 
 
+def test_collect_usage_reads_trees_that_share_a_credentials_file_in_sequence(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The organization a tree names can be out of date, the file cannot."""
+    import usage as usage_module
+    from subscriptions import ClaudeOrg
+    from usage import ClaudeProfile, ToolUsage
+
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "a" / ".credentials.json").write_text("{}")
+    (tmp_path / "b" / ".credentials.json").symlink_to(tmp_path / "a" / ".credentials.json")
+    readers = {}
+
+    def fetch(profile, force=False):
+        readers[profile.label] = threading.current_thread()
+        time.sleep(0.05)  # so another reader takes the second tree if it can
+        return ToolUsage(tool="claude")
+
+    monkeypatch.setattr(usage_module, "fetch_claude_usage_for", fetch)
+    monkeypatch.setattr(usage_module, "fetch_codex_usage", lambda: ToolUsage(tool="codex"))
+    monkeypatch.setattr(usage_module, "fetch_opencode_usage", lambda: ToolUsage(tool="opencode"))
+    usage_module.collect_usage([
+        ClaudeProfile(label=name, config_dir=tmp_path / name, org=ClaudeOrg(uuid=name)) for name in ("a", "b")])
+    assert readers["a"] is readers["b"]
+
+
 def test_collect_usage_reports_the_other_sources_before_it_raises(monkeypatch: pytest.MonkeyPatch):
     import usage as usage_module
     from usage import ToolUsage

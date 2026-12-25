@@ -662,6 +662,17 @@ def test_a_tree_that_changed_accounts_never_shows_the_old_numbers_under_the_new_
     assert daemon.cards() == [("Claude B", 30.0), ("Codex", 30.0)]
 
 
+def test_a_label_does_not_change_when_the_next_account_answers(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Two organizations on one plan are told apart by name, from the first answer on."""
+    sources = _Sources(monkeypatch, "A", "B")
+    sources.profiles = [replace(p, org=replace(p.org, type="claude_team")) for p in sources.profiles]
+    daemon = _Watched(tmp_path / "hud.json")
+    daemon.poll_usage_once()
+    labels = {label for cards in daemon.seen for label, _ in cards}
+    assert labels == {label for label, _ in daemon.cards()}
+
+
 def test_a_hung_price_list_does_not_hold_back_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     _Sources(monkeypatch, "A")
     pricing_started, prices = threading.Event(), threading.Event()

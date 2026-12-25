@@ -669,12 +669,16 @@ def collect_usage(
     other cards does not move with each answer.
 
     Trees of one organization can share a refresh token, which works only once,
-    so one reader takes them in sequence. So do trees that name no organization."""
+    so one reader takes them in sequence. So do trees that name no organization,
+    and trees that reach one credentials file, whatever organization each names."""
     profiles = claude_profiles() if profiles is None else profiles
     fetched_at = datetime.now(timezone.utc)
     by_org: dict[str | None, list] = {}
+    org_of_file: dict[Path, str | None] = {}
     for i, profile in enumerate(profiles):
-        by_org.setdefault(profile.org.uuid if profile.org else None, []).append(
+        org = org_of_file.setdefault((profile.config_dir / ".credentials.json").resolve(),
+                                     profile.org.uuid if profile.org else None)
+        by_org.setdefault(org, []).append(
             (i, lambda p=profile: fetch_claude_usages([p], force=force)[0]))
     local = [(len(profiles), fetch_codex_usage), (len(profiles) + 1, fetch_opencode_usage)]
     todo: SimpleQueue = SimpleQueue()
