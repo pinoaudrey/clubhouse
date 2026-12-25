@@ -912,6 +912,26 @@ def test_a_retry_that_came_due_before_a_poll_does_not_cause_a_second_one(retryin
     assert not daemon._usage_due.is_set()
 
 
+def test_a_wake_during_a_poll_is_kept_for_the_next_one(retrying, monkeypatch: pytest.MonkeyPatch):
+    """A cswap switch that lands after the poll read the trees needs another poll."""
+    daemon, _ = retrying
+
+    def collect(profiles=None, **kw):
+        daemon._usage_due.set()
+        return [_claude_usage()], _now()
+
+    monkeypatch.setattr(serve_module, "collect_usage", collect)
+    daemon.poll_usage_once()
+    assert daemon._usage_due.is_set()
+
+
+def test_a_poll_that_starts_during_stop_keeps_the_loop_awake(retrying):
+    daemon, poll = retrying
+    daemon.stop()
+    poll(_claude_usage())
+    assert daemon._usage_due.is_set()
+
+
 def test_stop_cancels_the_retry(retrying):
     daemon, poll = retrying
     timer = poll(LOST)

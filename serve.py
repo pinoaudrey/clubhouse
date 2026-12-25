@@ -586,6 +586,8 @@ class HudDaemon:
         # This poll answers any request made before it, such as a retry that came
         # due while the launch polls ran.
         self._usage_due.clear()
+        if self._stop.is_set():  # stop() wakes the loop with the same event
+            self._usage_due.set()
         # One discovery, shared: reading the trees twice could hand build_snapshot
         # a usage list and a profile list that disagree about what exists.
         profiles = claude_profiles()
