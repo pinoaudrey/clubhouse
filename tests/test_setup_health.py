@@ -114,3 +114,9 @@ def test_agents_dir_env_var_points_it_somewhere_else(tmp_path: Path, monkeypatch
     root = _fake_agents_dir(tmp_path, "#!/bin/sh\nexit 0\n")
     monkeypatch.setenv("AGENTS_DIR", str(root))
     assert setup_health.check_setup_path() == root / "bin" / "check-setup.sh"
+
+
+def test_output_that_is_not_text_produces_no_block(tmp_path: Path):
+    """An exception here would leave the last all-clear on the card."""
+    root = _fake_agents_dir(tmp_path, "#!/bin/sh\nprintf '\\377\\376'\n")
+    assert collect_setup(root) is None

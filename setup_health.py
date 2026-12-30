@@ -54,7 +54,7 @@ def collect_setup(agents_dir: Path | None = None) -> dict | None:
             text=True,
             timeout=CHECK_TIMEOUT_SECONDS,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, subprocess.TimeoutExpired):  # ValueError: not UTF-8
         return None
     # A non-zero exit is how the check reports problems, so it is not a failure
     # here — except for the code it uses to say it could not run at all, which
