@@ -4,6 +4,7 @@ profiles, the read cache, rate-limit backoff, and OAuth token refresh."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
 import time
@@ -734,3 +735,106 @@ def test_a_wait_read_back_from_a_large_clock_keeps_its_whole_seconds():
     assert usage_module._short_delay(44.2) == "45s"
     assert usage_module._short_delay(0) == "0s"
 
+
+
+def _limit_event(at: str | None, used: float, limit_id: str = "codex") -> dict:
+    event = {"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {
+        "limit_id": limit_id,
+        "primary": {"window_minutes": 10080, "used_percent": used, "resets_at": None},
+    }}}
+    return {"timestamp": at, **event} if at else event
+
+
+def _append(path: Path, *events: dict) -> None:
+    with path.open("a") as fh:
+        for event in events:
+            fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+
+
+def _codex_pct(root: Path) -> float | None:
+    from usage import fetch_codex_usage
+
+    return fetch_codex_usage(root=root).windows[0].pct
+
+
+@pytest.fixture
+def folded(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    """Every rate-limit line the rollout scanner parses, in order."""
+    import usage as usage_module
+
+    lines: list[bytes] = []
+    real = usage_module._fold_rate_limits
+    monkeypatch.setattr(usage_module, "_fold_rate_limits",
+                        lambda scan, line, at: (lines.append(line), real(scan, line, at))[1])
+    return lines
+
+
+def test_codex_usage_parses_only_what_was_appended(tmp_path: Path, folded: list[bytes]):
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    _write_jsonl(rollout, [_limit_event(f"2026-08-04T10:0{i}:00Z", i) for i in range(5)])
+    assert _codex_pct(tmp_path / "codex") == 4
+    assert len(folded) == 5
+
+    assert _codex_pct(tmp_path / "codex") == 4
+    assert len(folded) == 5  # unchanged: nothing is parsed again
+
+    _append(rollout, _limit_event("2026-08-04T11:00:00Z", 60))
+    assert _codex_pct(tmp_path / "codex") == 60
+    assert len(folded) == 6  # one new event, one parse
+
+
+def test_codex_usage_reads_a_half_written_line_when_it_is_complete(tmp_path: Path):
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    _write_jsonl(rollout, [_limit_event("2026-08-04T10:00:00Z", 1)])
+    line = json.dumps(_limit_event("2026-08-04T11:00:00Z", 70)) + "\n"
+    with rollout.open("a") as fh:
+        fh.write(line[:60])
+    assert _codex_pct(tmp_path / "codex") == 1
+    with rollout.open("a") as fh:
+        fh.write(line[60:])
+    assert _codex_pct(tmp_path / "codex") == 70
+
+
+@pytest.mark.parametrize("filler", [0, 50])
+def test_codex_usage_rereads_a_rewritten_rollout(tmp_path: Path, filler: int):
+    """A rewrite in place can leave the file shorter or longer. Neither may keep
+    the numbers of the old contents."""
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    _write_jsonl(rollout, [_limit_event(f"2026-08-04T10:0{i}:00Z", 90) for i in range(3)])
+    assert _codex_pct(tmp_path / "codex") == 90
+    _write_jsonl(rollout, [_limit_event("2026-08-04T09:00:00Z", 5)]
+                 + [{"type": "response_item", "payload": {"n": i}} for i in range(filler)])
+    assert _codex_pct(tmp_path / "codex") == 5
+
+
+def test_codex_usage_does_not_keep_an_event_from_an_unfinished_line(tmp_path: Path):
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(json.dumps(_limit_event("2026-08-04T10:00:00Z", 90)))  # no newline yet
+    assert _codex_pct(tmp_path / "codex") == 90
+    _write_jsonl(rollout, [_limit_event("2026-08-04T09:00:00Z", 5)] * 2)
+    assert _codex_pct(tmp_path / "codex") == 5
+
+
+def test_codex_usage_forgets_rollouts_that_left_the_scan(tmp_path: Path):
+    import usage as usage_module
+
+    root = tmp_path / "codex"
+    for name in ("a", "b"):
+        _write_jsonl(root / "sessions" / f"rollout-{name}.jsonl", [_limit_event("2026-08-04T10:00:00Z", 1)])
+    usage_module.fetch_codex_usage(root=root)
+    (root / "sessions" / "rollout-a.jsonl").unlink()
+    usage_module.fetch_codex_usage(root=root)
+    assert list(usage_module._rollout_scans) == [str(root / "sessions" / "rollout-b.jsonl")]
+
+
+def test_codex_undated_events_keep_following_the_file_mtime(tmp_path: Path):
+    from usage import fetch_codex_usage
+
+    rollout = tmp_path / "codex" / "sessions" / "rollout-a.jsonl"
+    _write_jsonl(rollout, [_limit_event(None, 19.0)])
+    os.utime(rollout, (1_785_000_000, 1_785_000_000))
+    assert fetch_codex_usage(root=tmp_path / "codex").read_at.timestamp() == 1_785_000_000
+    _append(rollout, {"type": "response_item", "payload": {}})
+    os.utime(rollout, (1_785_000_600, 1_785_000_600))
+    assert fetch_codex_usage(root=tmp_path / "codex").read_at.timestamp() == 1_785_000_600
