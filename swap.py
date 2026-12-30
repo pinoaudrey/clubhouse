@@ -131,7 +131,7 @@ def _readings(raw: dict) -> dict[str, ToolUsage]:
 
 
 def _auto(cswap: str, run=_run) -> dict | None:
-    """Whether the auto-rotator is alive, and the threshold it switches at.
+    """Whether the auto-rotator is alive, and the threshold it switches at while it is.
     `None` when the question could not be asked — never a stand-in for "off"."""
     probe = run(["pgrep", "-f", "cswap auto"])
     if probe is None or probe.returncode not in (0, 1):
@@ -139,7 +139,7 @@ def _auto(cswap: str, run=_run) -> dict | None:
     running = probe.returncode == 0
 
     threshold = None
-    config = run([cswap, "config"])
+    config = run([cswap, "config"]) if running else None
     if config is not None and config.returncode == 0:
         match = re.search(r"^autoswitch\.threshold\s+(\d+)", config.stdout, re.MULTILINE)
         if match:

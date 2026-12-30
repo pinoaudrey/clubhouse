@@ -143,13 +143,21 @@ def test_output_that_is_not_the_contract_is_refused():
         assert collect_swap(run=_runner(list_out=_completed(stdout))) is None
 
 
-def test_auto_not_running_is_a_definite_answer():
-    block = collect_swap(run=_runner(
+def test_auto_not_running_is_a_definite_answer_and_reads_no_config():
+    answer = _runner(
         list_out=_completed(json.dumps(LIST_JSON)),
         config_out=_completed(CONFIG_TEXT),
         pgrep_rc=1,
-    ))
-    assert block["auto"] == {"running": False, "threshold": 90}
+    )
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        return answer(cmd)
+
+    block = collect_swap(run=run)
+    assert block["auto"] == {"running": False, "threshold": None}
+    assert not any("config" in cmd for cmd in calls)
 
 
 def test_an_unaskable_auto_question_is_null_not_off():

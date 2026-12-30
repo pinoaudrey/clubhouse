@@ -322,7 +322,7 @@ config tree no longer implies an account; this block is the card's answer to
 | `accounts[].organization_uuid` | string or null | The organization the account belongs to — the same key `subscriptions[]` entries are grouped by. |
 | `accounts[].subscription_id` | string or null | The `subscriptions[]` entry this account resolves to on this machine, joined by organization uuid. `null` when the organization is not signed in here; an account is never guessed onto another subscription. |
 | `accounts[].active` | bool | Whether this slot holds the default profile's credential. This is the same fact `subscriptions[].active` reports, reached through cswap instead of through the tree; the two can disagree only transiently, because subscriptions rebuild on the slower usage poll. A reader showing both should use the same words for them. |
-| `auto` | object or null | The auto-rotator's state: `running` (a `cswap auto` process is alive) and `threshold` (the window percentage it switches at, `null` when unreadable). The whole object is `null` when the question could not be asked — **unknown, never "off"**: a rotator we could not see might be switching accounts right now. |
+| `auto` | object or null | The auto-rotator's state: `running` (a `cswap auto` process is alive) and `threshold` (the window percentage it switches at, `null` when unreadable or when the rotator is not running). The whole object is `null` when the question could not be asked — **unknown, never "off"**: a rotator we could not see might be switching accounts right now. |
 
 `null` as a whole whenever cswap is absent, hangs, fails, or answers outside the
 contract. The daemon clears the block on a failed poll rather than holding the
