@@ -38,7 +38,7 @@ Run it with `agenthud serve` (or `agenthud --serve`), optionally with `--host` a
   and shared with every live Claude Code session. This daemon is meant to be the
   single resident poller.
 - Live activity (running agents and their state) polls every 2 seconds, since it
-  is cheap on-disk reads plus two `ps` calls. A session's title comes from a
+  is cheap on-disk reads plus one `ps` call. A session's title comes from a
   bounded tail of its transcript, reread only when the file changes.
 - Setup health polls every 60 seconds. It shells out to `~/.agents/bin/check-setup.sh`,
   which is well under a second but not free, and drift arrives at the speed of a
