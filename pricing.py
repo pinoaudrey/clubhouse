@@ -418,10 +418,8 @@ def _parse_with_cache(files: list[Path], parse_fn, cache: dict) -> list[_ParsedF
     of MB, and the win here is skipping unchanged files entirely, not parallelism.
     """
     results: list[_ParsedFile] = []
-    current: set[str] = set()
     for path in files:
         key = str(path)
-        current.add(key)
         try:
             stat = path.stat()
         except OSError:
@@ -433,9 +431,16 @@ def _parse_with_cache(files: list[Path], parse_fn, cache: dict) -> list[_ParsedF
         parsed = parse_fn(path)
         cache[key] = {"mtime": stat.st_mtime, "size": stat.st_size, "parsed": parsed}
         results.append(parsed)
-    for key in [k for k in cache if k not in current]:  # forget files that vanished
-        del cache[key]
     return results
+
+
+def _forget_missing(cache: dict, files: list[Path]) -> None:
+    """Drop the entries of files that no longer exist. Every subscription shares
+    one Claude cache, so call this once with the files of all of them: a call
+    per subscription drops the entries of the others."""
+    current = {str(path) for path in files}
+    for key in [k for k in cache if k not in current]:
+        del cache[key]
 
 
 def _pricing_cache_file(cache_dir: Path | None) -> Path:
@@ -577,11 +582,14 @@ def collect_value(
 
     # ---- Claude: one SubValue per subscription, across all its trees ----
     subs: list[SubValue] = []
+    claude_files: list[Path] = []
     for sub_id, projects_dirs in _claude_account_dirs(home):
         files = sorted(f for d in projects_dirs for f in d.glob("*/*.jsonl"))
+        claude_files.extend(files)
         parsed = _parse_with_cache(files, _parse_claude_file, scan_cache["claude"])
         by_date = _price_parsed(parsed, resolver)
         subs.append(_sub_from_dates(sub_id, by_date, today, month_prefix))
+    _forget_missing(scan_cache["claude"], claude_files)
 
     # ---- Codex: one SubValue across all session dirs ----
     codex_files: list[Path] = []
@@ -589,6 +597,7 @@ def collect_value(
         codex_files.extend(d.glob("**/rollout-*.jsonl"))
     codex_files.sort()
     codex_parsed = _parse_with_cache(codex_files, _parse_codex_file, scan_cache["codex"])
+    _forget_missing(scan_cache["codex"], codex_files)
     codex_by_date = _price_parsed(codex_parsed, resolver)
     subs.append(_sub_from_dates(SUB_CODEX, codex_by_date, today, month_prefix))
 

@@ -180,6 +180,36 @@ def test_scan_cache_invalidates_on_mtime_change(monkeypatch: pytest.MonkeyPatch,
     assert second.sub("claude-team").today_usd == 250.0
 
 
+def test_two_subscriptions_keep_each_others_scan_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The second scan parses nothing, and a deleted transcript leaves the cache."""
+    monkeypatch.setattr(pricing, "load_price_table", lambda **kw: _TEST_TABLE)
+    monkeypatch.setattr(pricing, "load_subscription_costs", lambda home=None: {})
+    home = tmp_path / "home"
+    usage = {"input_tokens": 100, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+    for name, org in ((".claude", "org-a"), (".claude-b", "org-b")):
+        tree = write_claude_tree(home, name, org_uuid=org, org_type="claude_max")
+        for session in ("s1.jsonl", "s2.jsonl"):
+            _write_claude_assistant(tree / "projects", "-proj", session,
+                                    "2026-07-21T18:00:00+00:00", "claude-opus-4-8", usage)
+    parsed: list[Path] = []
+    real = pricing._parse_claude_file
+    monkeypatch.setattr(pricing, "_parse_claude_file", lambda path, *rest: (parsed.append(path), real(path, *rest))[1])
+    now = datetime(2026, 7, 21, 15, 0, tzinfo=timezone.utc)
+    cache_dir = tmp_path / "cache"
+
+    first = pricing.collect_value(now=now, home=home, cache_dir=cache_dir)
+    assert first.month_total_usd == 400.0 and len(parsed) == 4
+    second = pricing.collect_value(now=now, home=home, cache_dir=cache_dir)
+    assert second.month_total_usd == 400.0 and len(parsed) == 4
+
+    gone = home / ".claude" / "projects" / "-proj" / "s1.jsonl"
+    gone.unlink()
+    third = pricing.collect_value(now=now, home=home, cache_dir=cache_dir)
+    assert third.month_total_usd == 300.0 and len(parsed) == 4
+    cached = pricing._load_scan_cache(cache_dir)["claude"]
+    assert str(gone) not in cached and len(cached) == 3
+
+
 def _write_codex_rollout(root: Path, rel: str, sid: str, thread_source: str, model: str,
                          turns: list[tuple[str, dict]]):
     lines = [{"type": "session_meta", "timestamp": turns[0][0] if turns else "2026-07-21T00:00:00Z",
