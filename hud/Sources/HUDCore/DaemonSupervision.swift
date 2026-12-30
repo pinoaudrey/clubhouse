@@ -54,6 +54,16 @@ public struct DaemonSupervision {
         consecutiveFailures = succeeded ? 0 : consecutiveFailures + 1
     }
 
+    /// Record what a launch did.
+    ///
+    /// A new process is not a success yet: it can die before it ever answers.
+    /// So it counts as a failure, and `noteHealthy` clears that as soon as the
+    /// daemon answers. With no new process, a daemon was already answering or
+    /// none could be started, and `isAnswering` tells the two apart.
+    public mutating func recordLaunch(spawned: Bool, isAnswering: @autoclosure () -> Bool, now: Date) {
+        recordAttempt(succeeded: !spawned && isAnswering(), now: now)
+    }
+
     /// Reset once a daemon is answering again, however it got there — the user
     /// may have started one by hand, and the next outage should get a fast retry
     /// rather than inheriting the old backoff.
