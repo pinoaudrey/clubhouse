@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Re-render on every poll. Published fires the current value on
+        // Re-render on every publish. Published fires the current value on
         // subscribe, so this also draws the initial state.
         let notifier = NeedsYouNotifier { [weak self] pid in
             self?.store.snapshot?.agents.first { $0.pid == pid }
@@ -329,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// SwiftUI wrapper for the card so it redraws on every poll.
+/// SwiftUI wrapper for the card so it redraws on every publish.
 private struct CardHost: View {
     @EnvironmentObject var store: HUDStore
     let onSelectAgent: (Agent) -> Void

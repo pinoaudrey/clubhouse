@@ -5,6 +5,10 @@ import SwiftUI
 /// cache the daemon also writes; if both fail the snapshot goes nil and the UI
 /// shows its offline state. A separate 30s ticker nudges `now` so countdowns
 /// keep moving without refetching.
+///
+/// Every publish rasterizes the menu-bar glance and redraws an open card, and
+/// most polls bring nothing new. So a poll publishes only when the content
+/// changed or the minute turned. An age under a minute then moves with the ticker.
 @MainActor
 public final class HUDStore: ObservableObject {
     @Published public private(set) var snapshot: HUDSnapshot?
@@ -17,6 +21,11 @@ public final class HUDStore: ObservableObject {
     /// is what `read_at` is for) while `isOffline` stays false. Only this says
     /// the daemon itself needs restarting.
     @Published public private(set) var isDaemonReachable: Bool = false
+
+    /// When `apply` last published. Not `now`: the ticker moves that too, and the
+    /// menu bar redraws on `snapshot` only, so a minute the ticker reached first
+    /// would leave an old number there with no sign of its age.
+    private var appliedAt = Date.distantPast
 
     private let endpoint = URL(string: "http://127.0.0.1:8737/v1/hud")!
     private let cacheURL: URL = FileManager.default
@@ -53,7 +62,7 @@ public final class HUDStore: ObservableObject {
         }
         tickTask = Task { [weak self] in
             while !Task.isCancelled {
-                await MainActor.run { self?.now = Date() }
+                await MainActor.run { self?.tick() }
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -66,23 +75,30 @@ public final class HUDStore: ObservableObject {
 
     public func refresh() async {
         if let fresh = await fetchFromDaemon() {
-            isDaemonReachable = true
+            setDaemonReachable(true)
             apply(fresh)
             return
         }
-        isDaemonReachable = false
-        if let cached = readFromCache() {
-            apply(cached)
-            return
-        }
-        snapshot = nil
-        isOffline = true
+        setDaemonReachable(false)
+        apply(readFromCache())
     }
 
-    private func apply(_ snap: HUDSnapshot) {
+    // @Published fires on every assignment, equal or not.
+    private func setDaemonReachable(_ reachable: Bool) {
+        if isDaemonReachable != reachable { isDaemonReachable = reachable }
+    }
+
+    func tick(at date: Date = Date()) {
+        now = date
+    }
+
+    func apply(_ snap: HUDSnapshot?, at date: Date = Date()) {
+        if isOffline != (snap == nil) { isOffline = snap == nil }
+        let minuteTurned = !Calendar.current.isDate(date, equalTo: appliedAt, toGranularity: .minute)
+        guard minuteTurned || !HUDSnapshot.sameContent(snapshot, snap) else { return }
         snapshot = snap
-        now = Date()
-        isOffline = false
+        now = date
+        appliedAt = date
     }
 
     private func fetchFromDaemon() async -> HUDSnapshot? {
